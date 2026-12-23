@@ -1,0 +1,193 @@
+package wal
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"math"
+	"runtime"
+	"testing"
+	"testing/iotest"
+)
+
+func mustAppend(t testing.TB, dst []byte, lsn uint64, payload []byte) []byte {
+	t.Helper()
+	b, err := appendRecord(dst, lsn, payload)
+	if err != nil {
+		t.Fatalf("appendRecord(lsn=%d, %d-byte payload): %v", lsn, len(payload), err)
+	}
+	return b
+}
+
+// rawRecord builds a record independently of appendRecord.
+func rawRecord(lsn uint64, payload []byte) []byte {
+	b := make([]byte, 16, 16+len(payload))
+	binary.LittleEndian.PutUint32(b[0:], uint32(len(payload)))
+	binary.LittleEndian.PutUint64(b[8:], lsn)
+	b = append(b, payload...)
+
+	table := crc32.MakeTable(crc32.Castagnoli)
+	crc := crc32.Update(0, table, b[0:4])
+	crc = crc32.Update(crc, table, b[8:])
+	binary.LittleEndian.PutUint32(b[4:], crc)
+	return b
+}
+
+func TestAppendRecordFormat(t *testing.T) {
+	prefix := []byte("existing")
+	got := mustAppend(t, bytes.Clone(prefix), 0x0102030405060708, []byte("hello"))
+	want := append(bytes.Clone(prefix), rawRecord(0x0102030405060708, []byte("hello"))...)
+	if !bytes.Equal(got, want) {
+		t.Errorf("encoded bytes differ\n got %x\nwant %x", got, want)
+	}
+}
+
+func TestRecordRoundTrip(t *testing.T) {
+	tests := []struct {
+		name    string
+		lsn     uint64
+		payload []byte
+	}{
+		{"typical", 42, []byte("hello")},
+		{"empty payload", 1, nil},
+		{"zero LSN and empty payload", 0, nil},
+		{"maximum LSN", math.MaxUint64, []byte("x")},
+		{"binary payload", 7, []byte{0x00, 0xff, '\r', '\n', 0x00}},
+		{"maximum payload", 9, bytes.Repeat([]byte{0xab}, maxPayloadSize)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := mustAppend(t, nil, tt.lsn, tt.payload)
+			lsn, payload, err := readRecord(bytes.NewReader(b))
+			if err != nil {
+				t.Fatalf("readRecord: %v", err)
+			}
+			if lsn != tt.lsn {
+				t.Errorf("lsn = %d, want %d", lsn, tt.lsn)
+			}
+			if !bytes.Equal(payload, tt.payload) {
+				t.Errorf("payload differs: got %d bytes, want %d", len(payload), len(tt.payload))
+			}
+		})
+	}
+}
+
+func TestReadRecordSequence(t *testing.T) {
+	payloads := []string{"first", "", "third"}
+	var b []byte
+	for i, p := range payloads {
+		b = mustAppend(t, b, uint64(i+1), []byte(p))
+	}
+
+	readers := map[string]io.Reader{
+		"full reads":     bytes.NewReader(b),
+		"one-byte reads": iotest.OneByteReader(bytes.NewReader(b)),
+	}
+	for name, r := range readers {
+		t.Run(name, func(t *testing.T) {
+			for i, want := range payloads {
+				lsn, payload, err := readRecord(r)
+				if err != nil {
+					t.Fatalf("record %d: %v", i, err)
+				}
+				if lsn != uint64(i+1) || string(payload) != want {
+					t.Errorf("record %d = (%d, %q), want (%d, %q)", i, lsn, payload, i+1, want)
+				}
+			}
+			if _, _, err := readRecord(r); err != io.EOF {
+				t.Errorf("after the last record: err = %v, want io.EOF", err)
+			}
+		})
+	}
+}
+
+func TestReadRecordTruncated(t *testing.T) {
+	b := mustAppend(t, nil, 42, []byte("hello"))
+	for n := 1; n < len(b); n++ {
+		if _, _, err := readRecord(bytes.NewReader(b[:n])); !errors.Is(err, errTruncated) {
+			t.Errorf("cut to %d of %d bytes: err = %v, want errTruncated", n, len(b), err)
+		}
+	}
+}
+
+func TestReadRecordBitFlip(t *testing.T) {
+	original := mustAppend(t, nil, 42, []byte("hello"))
+	for bit := range len(original) * 8 {
+		b := bytes.Clone(original)
+		b[bit/8] ^= 1 << (bit % 8)
+
+		_, _, err := readRecord(bytes.NewReader(b))
+		// A larger length can look like a cut record, so errTruncated is also
+		// correct when the flipped bit is in the length field.
+		inLength := bit/8 < 4
+		if !errors.Is(err, errCorrupt) && !(inLength && errors.Is(err, errTruncated)) {
+			t.Errorf("byte %d, bit %d flipped: err = %v, want errCorrupt", bit/8, bit%8, err)
+		}
+	}
+}
+
+func TestReadRecordRejectsLengthBeforeAllocating(t *testing.T) {
+	for _, length := range []uint32{maxPayloadSize + 1, math.MaxUint32} {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			b := rawRecord(1, nil)
+			binary.LittleEndian.PutUint32(b, length)
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, _, err := readRecord(bytes.NewReader(b))
+			runtime.ReadMemStats(&after)
+
+			if !errors.Is(err, errCorrupt) {
+				t.Errorf("err = %v, want errCorrupt", err)
+			}
+			if got := after.TotalAlloc - before.TotalAlloc; got >= maxPayloadSize {
+				t.Errorf("allocated %d bytes for a rejected record", got)
+			}
+		})
+	}
+}
+
+func TestAppendRecordTooLarge(t *testing.T) {
+	if _, err := appendRecord(nil, 1, make([]byte, maxPayloadSize+1)); !errors.Is(err, errTooLarge) {
+		t.Errorf("err = %v, want errTooLarge", err)
+	}
+}
+
+// Recovery cuts the log at a truncated record, so a temporary I/O error must
+// not look like one.
+func TestReadRecordPassesThroughReadErrors(t *testing.T) {
+	errDisk := errors.New("disk error")
+	b := rawRecord(42, []byte("hello"))
+	for n := range len(b) {
+		r := io.MultiReader(bytes.NewReader(b[:n]), iotest.ErrReader(errDisk))
+		_, _, err := readRecord(r)
+		if !errors.Is(err, errDisk) || errors.Is(err, errTruncated) || errors.Is(err, errCorrupt) {
+			t.Errorf("read error after %d bytes: err = %v, want only %v", n, err, errDisk)
+		}
+	}
+}
+
+func FuzzReadRecord(f *testing.F) {
+	valid := rawRecord(42, []byte("hello"))
+	f.Add([]byte{})
+	f.Add(valid)
+	f.Add(valid[:len(valid)-1])
+	f.Add(bytes.Repeat([]byte{0xff}, headerSize))
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		lsn, payload, err := readRecord(bytes.NewReader(b))
+		if err != nil {
+			if err != io.EOF && !errors.Is(err, errTruncated) && !errors.Is(err, errCorrupt) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			return
+		}
+		// Every accepted record has exactly one encoding.
+		if again := mustAppend(t, nil, lsn, payload); !bytes.HasPrefix(b, again) {
+			t.Fatalf("record does not encode back to its input\n got %x\nfrom %x", again, b)
+		}
+	})
+}
