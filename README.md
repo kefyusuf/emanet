@@ -1,2 +1,40 @@
 # emanet
-A durable job queue platform in Go, built from scratch to learn how its parts work
+
+A durable job queue platform in Go, built from scratch to learn how its parts
+work. *Emanet* is Turkish for something entrusted to your care: a job the
+system has accepted must not be lost.
+
+> **Status:** scaffold only. Nothing is implemented yet.
+> This is a learning project, not intended for production use.
+
+## Planned architecture
+
+```
+client -> load balancer -> API node 1..N (custom HTTP server)
+                                | TCP
+                       storage node: broker + KV
+                            (shared WAL package)
+                                | TCP
+                       workers (worker pool)
+```
+
+Delivery is at-least-once, so jobs must be idempotent.
+
+## Phases
+
+1. WAL and key-value store ([#1](https://github.com/kefyusuf/emanet/issues/1))
+2. Message broker: ack, redelivery, consumer offsets
+3. Worker pool
+4. HTTP server
+5. Load balancer: health checks, connection draining
+
+## References
+
+- HTTP: RFC 9110 and RFC 9112. The supported subset will be documented here.
+- API errors: RFC 9457 (Problem Details)
+- Key-value protocol: a subset of the Redis serialization protocol (RESP)
+- Security: OWASP API Security Top 10 (2023) and relevant OWASP ASVS requirements
+
+## Security
+
+Phase 1 has no authentication or TLS. Do not expose it to an untrusted network.
