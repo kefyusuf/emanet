@@ -129,6 +129,14 @@ func TestReadRecordBitFlip(t *testing.T) {
 	}
 }
 
+// A crash can leave zero-filled space at the end of a file. It must not decode
+// as an empty record with LSN 0.
+func TestReadRecordZeroFilled(t *testing.T) {
+	if _, _, err := readRecord(bytes.NewReader(make([]byte, 64))); !errors.Is(err, errCorrupt) {
+		t.Errorf("err = %v, want errCorrupt", err)
+	}
+}
+
 func TestReadRecordRejectsLengthBeforeAllocating(t *testing.T) {
 	for _, length := range []uint32{maxPayloadSize + 1, math.MaxUint32} {
 		t.Run(fmt.Sprint(length), func(t *testing.T) {
