@@ -195,6 +195,8 @@ func TestOpenRefusesDamagedLog(t *testing.T) {
 	second := rawRecord(2, []byte("second"))
 	flipped := bytes.Clone(second)
 	flipped[len(flipped)-1] ^= 1
+	badLength := bytes.Clone(second)
+	badLength[0] ^= 1
 
 	tests := []struct {
 		name    string
@@ -202,10 +204,13 @@ func TestOpenRefusesDamagedLog(t *testing.T) {
 		wantErr error
 		offset  int
 	}{
-		{"damaged last record", slices.Concat(first, flipped), errCorrupt, len(first)},
 		{"damaged middle record", slices.Concat(first, flipped, rawRecord(3, nil)), errCorrupt, len(first)},
-		{"cut last record", slices.Concat(first, second[:len(second)-1]), errTruncated, len(first)},
+		{"damaged length before a later record", slices.Concat(first, badLength, rawRecord(3, nil)), errCorrupt, len(first)},
+		{"cut record before a later record", slices.Concat(first, rawRecord(2, make([]byte, 50))[:30], rawRecord(3, nil)), errTruncated, len(first)},
+		{"damaged record before a cut record", slices.Concat(first, flipped, rawRecord(3, []byte("third"))[:headerSize]), errCorrupt, len(first)},
+		{"damage larger than one record", slices.Concat(first, make([]byte, maxRecordSize+1)), errCorrupt, len(first)},
 		{"LSN gap", slices.Concat(first, rawRecord(3, nil)), errCorrupt, len(first)},
+		{"repeated LSN", slices.Concat(first, first), errCorrupt, len(first)},
 		{"wrong first LSN", second, errCorrupt, 0},
 	}
 	for _, tt := range tests {
@@ -259,10 +264,21 @@ type fakeFile struct {
 	data              []byte
 	calls             []string
 	writeErr, syncErr error
+	truncateErr       error
 }
 
-func (f *fakeFile) Write(p []byte) (int, error) {
+func (f *fakeFile) Truncate(size int64) error {
+	f.calls = append(f.calls, "truncate")
+	if f.truncateErr != nil {
+		return f.truncateErr
+	}
+	f.data = f.data[:size]
+	return nil
+}
+
+func (f *fakeFile) WriteAt(p []byte, off int64) (int, error) {
 	f.calls = append(f.calls, "write")
+	f.data = f.data[:off]
 	if f.writeErr != nil {
 		n := len(p) / 2
 		f.data = append(f.data, p[:n]...)
