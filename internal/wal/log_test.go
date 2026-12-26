@@ -172,6 +172,24 @@ func TestLogClosed(t *testing.T) {
 	}
 }
 
+// Close must not wait for a running Replay, because fn itself may call Close.
+func TestLogCloseDuringReplay(t *testing.T) {
+	l := mustOpen(t, t.TempDir())
+	// Use more data than Replay buffers, so it has to read again after Close.
+	big := strings.Repeat("x", 100<<10)
+	mustAppendLog(t, l, big, big, big)
+
+	err := l.Replay(1, func(lsn LSN, _ []byte) error {
+		if lsn == 1 {
+			return l.Close()
+		}
+		return nil
+	})
+	if !errors.Is(err, ErrClosed) {
+		t.Errorf("err = %v, want ErrClosed", err)
+	}
+}
+
 func TestOpenRefusesDamagedLog(t *testing.T) {
 	first := rawRecord(1, []byte("first"))
 	second := rawRecord(2, []byte("second"))

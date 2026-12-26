@@ -134,7 +134,8 @@ func (l *Log) Append(payload []byte) (LSN, error) {
 
 // Replay calls fn in order for each record with an LSN of at least from. It
 // covers the records acknowledged before Replay was called. It stops at the
-// first error from fn and returns that error. fn may keep payload.
+// first error from fn and returns that error. If the log is closed before
+// Replay has read every record, Replay returns ErrClosed. fn may keep payload.
 func (l *Log) Replay(from LSN, fn func(lsn LSN, payload []byte) error) error {
 	l.mu.Lock()
 	size, err := l.size, l.err
@@ -163,6 +164,9 @@ func (l *Log) scan(r io.Reader, fn func(LSN, []byte) error) error {
 		if err == io.EOF {
 			return nil
 		}
+		if errors.Is(err, os.ErrClosed) {
+			return ErrClosed // Close was called during Replay.
+		}
 		if err != nil {
 			return fmt.Errorf("%w: %s at offset %d", err, l.path, offset)
 		}
@@ -176,7 +180,8 @@ func (l *Log) scan(r io.Reader, fn func(LSN, []byte) error) error {
 	}
 }
 
-// Close closes the log. Every acknowledged record is already durable.
+// Close closes the log. Every acknowledged record is already durable. Close
+// does not wait for a running Replay.
 func (l *Log) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
