@@ -17,8 +17,17 @@ type LSN uint64
 // ErrClosed is returned when a closed log is used.
 var ErrClosed = errors.New("wal: log is closed")
 
-// segmentName is the segment file, named after the LSN of its first record.
-const segmentName = "00000000000000000001.wal"
+// ErrLocked is returned by Open when another Log uses the directory.
+var ErrLocked = errors.New("wal: directory is in use")
+
+const (
+	// segmentName is the segment file, named after the LSN of its first record.
+	segmentName = "00000000000000000001.wal"
+
+	// lockName is the lock file. It is never deleted: another process could
+	// lock the deleted file while a third one locks its replacement.
+	lockName = "LOCK"
+)
 
 // segmentFile is the part of *os.File that a Log uses. Tests replace it to
 // inject errors.
@@ -30,9 +39,10 @@ type segmentFile interface {
 }
 
 // Log is an append-only log stored in one segment file. Its methods are safe
-// for concurrent use. Only one Log may use a directory at a time.
+// for concurrent use.
 type Log struct {
 	path string
+	lock io.Closer // Keeps other logs out of the directory.
 
 	mu   sync.Mutex
 	file segmentFile
@@ -43,32 +53,49 @@ type Log struct {
 }
 
 // Open opens the log in dir and verifies every record in it. It creates dir if
-// needed, but the parent of dir must exist.
+// needed, but the parent of dir must exist. Only one Log can use dir at a time;
+// Open returns ErrLocked if it is in use.
 //
 // Open returns an error if any record is damaged or incomplete. It does not
 // repair the log.
-func Open(dir string) (*Log, error) {
+func Open(dir string) (_ *Log, err error) {
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("wal: create directory: %w", err)
 	}
+
+	// Take the lock before touching the segment.
+	lock, err := lockFile(filepath.Join(dir, lockName))
+	if err != nil {
+		return nil, fmt.Errorf("wal: lock directory: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			lock.Close()
+		}
+	}()
+
 	path := filepath.Join(dir, segmentName)
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("wal: open segment: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			f.Close()
+		}
+	}()
 
 	l, err := newLog(f, path)
 	if err != nil {
-		f.Close()
 		return nil, err
 	}
+	l.lock = lock
 
 	// A new file or directory survives a power loss only after the directory
 	// that lists it is synced. An earlier Open may have stopped before doing
 	// this, so do it every time.
 	for _, d := range []string{dir, filepath.Dir(filepath.Clean(dir))} {
 		if err := syncDir(d); err != nil {
-			f.Close()
 			return nil, fmt.Errorf("wal: sync directory: %w", err)
 		}
 	}
@@ -189,5 +216,9 @@ func (l *Log) Close() error {
 		return ErrClosed
 	}
 	l.err = ErrClosed
-	return l.file.Close()
+	err := l.file.Close()
+	if l.lock != nil { // Nil in tests that use a fake segment.
+		err = errors.Join(err, l.lock.Close())
+	}
+	return err
 }

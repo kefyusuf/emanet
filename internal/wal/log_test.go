@@ -239,7 +239,11 @@ func TestOpenPermissions(t *testing.T) {
 	}
 	dir := filepath.Join(t.TempDir(), "wal")
 	mustOpen(t, dir)
-	for path, want := range map[string]os.FileMode{dir: 0o700, filepath.Join(dir, segmentName): 0o600} {
+	for path, want := range map[string]os.FileMode{
+		dir:                             0o700,
+		filepath.Join(dir, segmentName): 0o600,
+		filepath.Join(dir, lockName):    0o600,
+	} {
 		info, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
