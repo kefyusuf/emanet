@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 )
@@ -33,19 +32,32 @@ func (l *Log) recoverTail(cause error) error {
 	return nil
 }
 
-// hasLaterRecord reports whether tail contains a valid record that shows that
-// the damage is not an incomplete last write.
+// hasLaterRecord reports whether tail shows that the damage is not an
+// incomplete last write.
+//
+// A valid header is enough evidence, even if its payload is damaged too: Append
+// starts a record only after the one before it is durable. Not reading payloads
+// also keeps the scan linear, whatever lengths the headers claim.
 func (l *Log) hasLaterRecord(tail []byte) bool {
 	// The damaged record may have lost its length, so a later record can start
 	// at any offset.
 	for i := 0; i+headerSize <= len(tail); i++ {
-		lsn, _, err := readRecord(bytes.NewReader(tail[i:]))
-		if err != nil {
+		_, n, ok := parseHeader((*[headerSize]byte)(tail[i:]))
+		if !ok {
 			continue
 		}
-		// A valid record at the start was rejected because of its LSN. That is
-		// a gap in the log, not an incomplete write.
-		if i == 0 || LSN(lsn) > l.next {
+		lsn := LSN(n)
+		if i == 0 {
+			// This is the damaged record itself. Another LSN means a gap in the
+			// log, not an incomplete write.
+			if lsn != l.next {
+				return true
+			}
+			continue
+		}
+		// Payloads can contain bytes that look like a header. Ignore an LSN that
+		// is too high for the number of records that fit before this offset.
+		if lsn > l.next && lsn-l.next <= LSN(i/headerSize) {
 			return true
 		}
 	}

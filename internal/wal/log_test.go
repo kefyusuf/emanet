@@ -207,6 +207,7 @@ func TestOpenRefusesDamagedLog(t *testing.T) {
 		{"damaged middle record", slices.Concat(first, flipped, rawRecord(3, nil)), errCorrupt, len(first)},
 		{"damaged length before a later record", slices.Concat(first, badLength, rawRecord(3, nil)), errCorrupt, len(first)},
 		{"cut record before a later record", slices.Concat(first, rawRecord(2, make([]byte, 50))[:30], rawRecord(3, nil)), errTruncated, len(first)},
+		{"damaged record before a cut record", slices.Concat(first, flipped, rawRecord(3, []byte("third"))[:headerSize]), errCorrupt, len(first)},
 		{"damage larger than one record", slices.Concat(first, make([]byte, maxRecordSize+1)), errCorrupt, len(first)},
 		{"LSN gap", slices.Concat(first, rawRecord(3, nil)), errCorrupt, len(first)},
 		{"repeated LSN", slices.Concat(first, first), errCorrupt, len(first)},

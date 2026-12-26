@@ -68,14 +68,34 @@ func TestRecoverOtherTails(t *testing.T) {
 	large := rawRecord(2, bytes.Repeat([]byte("x"), maxPayloadSize))
 	large[len(large)-1] ^= 1
 	olderInPayload := rawRecord(2, append(rawRecord(1, []byte("old")), "more"...))
+	sameInPayload := rawRecord(2, append(rawRecord(2, []byte("same")), "more"...))
+	impossibleInPayload := rawRecord(2, append(rawRecord(1<<40, []byte("far")), "more"...))
 	for name, tail := range map[string][]byte{
 		"zeros":                 make([]byte, 4096),
 		"payload never written": slices.Concat(rawRecord(2, []byte("last"))[:headerSize], make([]byte, 4)),
 		"largest record":        large,
 		// A payload may contain bytes that look like an older record.
-		"older record in payload": olderInPayload[:len(olderInPayload)-1],
+		"older record in payload":      olderInPayload[:len(olderInPayload)-1],
+		"same LSN in payload":          sameInPayload[:len(sameInPayload)-1],
+		"impossible record in payload": impossibleInPayload[:len(impossibleInPayload)-1],
 	} {
 		t.Run(name, func(t *testing.T) { checkRecovery(t, tail) })
+	}
+}
+
+// A client controls the payload, so it can fill it with valid headers. Each one
+// must not cause a read or an allocation of the length it claims.
+func TestRecoveryScanDoesNotReadPayloads(t *testing.T) {
+	header := rawRecord(1, make([]byte, maxPayloadSize))[:headerSize]
+	tail := rawRecord(2, bytes.Repeat(header, 1000))
+	tail = tail[:len(tail)-1]
+	l := &Log{next: 2}
+	if allocs := testing.AllocsPerRun(1, func() {
+		if l.hasLaterRecord(tail) {
+			t.Error("hasLaterRecord = true, want false")
+		}
+	}); allocs != 0 {
+		t.Errorf("scan made %v allocations, want 0", allocs)
 	}
 }
 
