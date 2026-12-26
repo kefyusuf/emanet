@@ -32,10 +32,11 @@ const (
 // segmentFile is the part of *os.File that a Log uses. Tests replace it to
 // inject errors.
 type segmentFile interface {
-	io.Writer
 	io.ReaderAt
+	io.WriterAt
 	io.Closer
 	Sync() error
+	Truncate(size int64) error
 }
 
 // Log is an append-only log stored in one segment file. Its methods are safe
@@ -50,14 +51,17 @@ type Log struct {
 	next LSN    // LSN of the next record.
 	buf  []byte // Reused to encode records.
 	err  error  // Set once the log can no longer accept records.
+
+	removed int64 // Bytes removed by recovery. Set only by Open.
 }
 
 // Open opens the log in dir and verifies every record in it. It creates dir if
 // needed, but the parent of dir must exist. Only one Log can use dir at a time;
 // Open returns ErrLocked if it is in use.
 //
-// Open returns an error if any record is damaged or incomplete. It does not
-// repair the log.
+// A crash can leave an incomplete record at the end of the log. Open removes it
+// and RemovedBytes reports its size. For any other damage, Open returns an
+// error and does not change the segment.
 func Open(dir string) (_ *Log, err error) {
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("wal: create directory: %w", err)
@@ -75,7 +79,8 @@ func Open(dir string) (_ *Log, err error) {
 	}()
 
 	path := filepath.Join(dir, segmentName)
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
+	// O_APPEND is not used because Windows cannot truncate a file opened with it.
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("wal: open segment: %w", err)
 	}
@@ -102,7 +107,8 @@ func Open(dir string) (_ *Log, err error) {
 	return l, nil
 }
 
-// newLog verifies the records in f and returns a log that appends to it.
+// newLog verifies the records in f, removes an incomplete last record, and
+// returns a log that appends to f.
 func newLog(f segmentFile, path string) (*Log, error) {
 	l := &Log{path: path, file: f, next: 1}
 	r := io.NewSectionReader(f, 0, 1<<63-1)
@@ -111,17 +117,25 @@ func newLog(f segmentFile, path string) (*Log, error) {
 		l.size += headerSize + int64(len(payload))
 		return nil
 	})
+	if errors.Is(err, errTruncated) || errors.Is(err, errCorrupt) {
+		err = l.recoverTail(err)
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	// A previous process may have written records and stopped before syncing
-	// them. Make them durable before anyone can read them.
+	// them. Make them durable before anyone can read them. This also makes a
+	// cut by recoverTail durable before new records replace it.
 	if err := f.Sync(); err != nil {
 		return nil, fmt.Errorf("wal: sync segment: %w", err)
 	}
 	return l, nil
 }
+
+// RemovedBytes returns the size of the incomplete record that Open removed, or
+// 0 if the log was intact.
+func (l *Log) RemovedBytes() int64 { return l.removed }
 
 // Append adds a record and returns its LSN. The record is durable once Append
 // returns without an error.
@@ -143,7 +157,7 @@ func (l *Log) Append(payload []byte) (LSN, error) {
 	}
 	l.buf = record
 
-	if _, err := l.file.Write(record); err != nil {
+	if _, err := l.file.WriteAt(record, l.size); err != nil {
 		l.err = fmt.Errorf("wal: write segment: %w", err)
 		return 0, l.err
 	}

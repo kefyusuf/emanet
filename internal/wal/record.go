@@ -71,14 +71,8 @@ func readRecord(r io.Reader) (lsn uint64, payload []byte, err error) {
 		return 0, nil, err
 	}
 
-	if headerChecksum(&header) != binary.LittleEndian.Uint32(header[12:16]) {
-		return 0, nil, errCorrupt
-	}
-
-	// A checksum detects accidental damage only, so still limit length before
-	// allocating.
-	length := binary.LittleEndian.Uint32(header[0:4])
-	if length > maxPayloadSize {
+	length, lsn, ok := parseHeader(&header)
+	if !ok {
 		return 0, nil, errCorrupt
 	}
 
@@ -94,7 +88,22 @@ func readRecord(r io.Reader) (lsn uint64, payload []byte, err error) {
 	if payloadChecksum(&header, payload) != binary.LittleEndian.Uint32(header[16:20]) {
 		return 0, nil, errCorrupt
 	}
-	return binary.LittleEndian.Uint64(header[4:12]), payload, nil
+	return lsn, payload, nil
+}
+
+// parseHeader returns the length and lsn fields. ok is false if the header is
+// damaged or length is above maxPayloadSize.
+func parseHeader(header *[headerSize]byte) (length uint32, lsn uint64, ok bool) {
+	if headerChecksum(header) != binary.LittleEndian.Uint32(header[12:16]) {
+		return 0, 0, false
+	}
+	// A checksum detects accidental damage only, so still limit length. Readers
+	// allocate that many bytes.
+	length = binary.LittleEndian.Uint32(header[0:4])
+	if length > maxPayloadSize {
+		return 0, 0, false
+	}
+	return length, binary.LittleEndian.Uint64(header[4:12]), true
 }
 
 // headerChecksum returns the CRC-32C of the length and lsn fields.
