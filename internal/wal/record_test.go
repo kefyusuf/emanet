@@ -24,16 +24,19 @@ func mustAppend(t testing.TB, dst []byte, lsn uint64, payload []byte) []byte {
 
 // rawRecord builds a record independently of appendRecord.
 func rawRecord(lsn uint64, payload []byte) []byte {
-	b := make([]byte, 16, 16+len(payload))
-	binary.LittleEndian.PutUint32(b[0:], uint32(len(payload)))
-	binary.LittleEndian.PutUint64(b[8:], lsn)
-	b = append(b, payload...)
+	b := rawHeader(uint32(len(payload)), lsn)
+	crc := crc32.Update(0, crc32.MakeTable(crc32.Castagnoli), b[4:12])
+	crc = crc32.Update(crc, crc32.MakeTable(crc32.Castagnoli), payload)
+	b = binary.LittleEndian.AppendUint32(b, crc)
+	return append(b, payload...)
+}
 
-	table := crc32.MakeTable(crc32.Castagnoli)
-	crc := crc32.Update(0, table, b[0:4])
-	crc = crc32.Update(crc, table, b[8:])
-	binary.LittleEndian.PutUint32(b[4:], crc)
-	return b
+// rawHeader builds the header up to and including a valid header_crc.
+func rawHeader(length uint32, lsn uint64) []byte {
+	b := binary.LittleEndian.AppendUint32(nil, length)
+	b = binary.LittleEndian.AppendUint64(b, lsn)
+	crc := crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli))
+	return binary.LittleEndian.AppendUint32(b, crc)
 }
 
 func TestAppendRecordFormat(t *testing.T) {
@@ -119,13 +122,22 @@ func TestReadRecordBitFlip(t *testing.T) {
 		b := bytes.Clone(original)
 		b[bit/8] ^= 1 << (bit % 8)
 
-		_, _, err := readRecord(bytes.NewReader(b))
-		// A larger length can look like a cut record, so errTruncated is also
-		// correct when the flipped bit is in the length field.
-		inLength := bit/8 < 4
-		if !errors.Is(err, errCorrupt) && !(inLength && errors.Is(err, errTruncated)) {
+		// This includes the length field: a damaged length must not look like a
+		// cut record.
+		if _, _, err := readRecord(bytes.NewReader(b)); !errors.Is(err, errCorrupt) {
 			t.Errorf("byte %d, bit %d flipped: err = %v, want errCorrupt", bit/8, bit%8, err)
 		}
+	}
+}
+
+// A valid header followed by the valid payload of another record must not be
+// accepted.
+func TestReadRecordMixedRecords(t *testing.T) {
+	first := rawRecord(1, []byte("hello"))
+	second := rawRecord(2, []byte("world"))
+	mixed := append(bytes.Clone(first[:16]), second[16:]...)
+	if _, _, err := readRecord(bytes.NewReader(mixed)); !errors.Is(err, errCorrupt) {
+		t.Errorf("err = %v, want errCorrupt", err)
 	}
 }
 
@@ -140,8 +152,8 @@ func TestReadRecordZeroFilled(t *testing.T) {
 func TestReadRecordRejectsLengthBeforeAllocating(t *testing.T) {
 	for _, length := range []uint32{maxPayloadSize + 1, math.MaxUint32} {
 		t.Run(fmt.Sprint(length), func(t *testing.T) {
-			b := rawRecord(1, nil)
-			binary.LittleEndian.PutUint32(b, length)
+			// The header checksum is valid, so only the limit can reject this.
+			b := append(rawHeader(length, 1), 0, 0, 0, 0)
 
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
