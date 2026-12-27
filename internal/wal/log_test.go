@@ -100,8 +100,13 @@ func TestLogReplayStopsOnError(t *testing.T) {
 }
 
 func TestLogConcurrent(t *testing.T) {
+	t.Run("one segment", func(t *testing.T) { testLogConcurrent(t, DefaultSegmentSize) })
+	t.Run("many segments", func(t *testing.T) { testLogConcurrent(t, twoRecords) })
+}
+
+func testLogConcurrent(t *testing.T, segmentSize int64) {
 	const writers, perWriter = 8, 25
-	l := mustOpen(t, t.TempDir())
+	l := mustOpenSize(t, t.TempDir(), segmentSize)
 
 	acked := make([]map[LSN]string, writers)
 	var wg sync.WaitGroup

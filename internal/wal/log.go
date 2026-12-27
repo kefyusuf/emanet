@@ -194,8 +194,7 @@ func (l *Log) RemovedBytes() int64 { return l.removed }
 //
 // If a write or sync fails, the state of the file is unknown, so this and
 // every later Append returns an error. The same happens if a new segment cannot
-// be created. A failed record may still be present
-// after the log is reopened.
+// be created. A failed record may still be present after the log is reopened.
 func (l *Log) Append(payload []byte) (LSN, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
