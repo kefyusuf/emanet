@@ -410,7 +410,7 @@ func TestKill(t *testing.T) {
 		t.Error("no log was split, or no snapshot was taken, or no segment was deleted")
 	}
 	// A short run is too small to rely on these.
-	if !testing.Short() && (applied == 0 || opening == 0) {
-		t.Error("no kill arrived between a write and its reply, or while the store was opening")
+	if !testing.Short() && (applied == 0 || opening == 0 || interrupted == 0) {
+		t.Error("no kill arrived between a write and its reply, while the store was opening, or during a snapshot")
 	}
 }

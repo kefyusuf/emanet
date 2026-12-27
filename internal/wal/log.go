@@ -21,8 +21,8 @@ var ErrClosed = errors.New("wal: log is closed")
 // ErrLocked is returned by Open when another Log uses the directory.
 var ErrLocked = errors.New("wal: directory is in use")
 
-// ErrTruncated is returned by Replay when records it needs have been deleted.
-var ErrTruncated = errors.New("wal: records have been deleted")
+// ErrDeleted is returned by Replay when records it needs have been deleted.
+var ErrDeleted = errors.New("wal: records have been deleted")
 
 const (
 	// DefaultSegmentSize is the segment size if Options does not set one.
@@ -103,6 +103,9 @@ func Open(dir string, opts Options) (_ *Log, err error) {
 	if opts.Start != nil {
 		if start, err = opts.Start(); err != nil {
 			return nil, err
+		}
+		if start == 0 {
+			return nil, errors.New("wal: start is 0, but LSNs start at 1")
 		}
 	}
 	l, err := newLog(osFS{}, dir, opts.SegmentSize, start)
@@ -299,7 +302,7 @@ func (l *Log) startSegment() error {
 // first error from fn and returns that error. If the log is closed before
 // Replay has read every record, Replay returns ErrClosed. If TruncateBefore has
 // deleted a record that it needs, or does so while Replay runs, Replay returns
-// ErrTruncated. fn may keep payload.
+// ErrDeleted. fn may keep payload.
 func (l *Log) Replay(from LSN, fn func(lsn LSN, payload []byte) error) error {
 	l.mu.Lock()
 	segments, err := slices.Clone(l.segments), l.err
@@ -308,7 +311,7 @@ func (l *Log) Replay(from LSN, fn func(lsn LSN, payload []byte) error) error {
 		return err
 	}
 	if max(from, 1) < segments[0].first {
-		return ErrTruncated
+		return ErrDeleted
 	}
 
 	// Read without the lock, so a slow fn does not block Append. The copied
@@ -326,7 +329,7 @@ func (l *Log) Replay(from LSN, fn func(lsn LSN, payload []byte) error) error {
 			return fnErr
 		})
 		if err != nil && fnErr == nil && errors.Is(err, ErrClosed) && !l.closed() {
-			return ErrTruncated // Only TruncateBefore closed the file.
+			return ErrDeleted // Only TruncateBefore closed the file.
 		}
 		if err != nil {
 			return err

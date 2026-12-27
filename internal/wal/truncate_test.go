@@ -41,8 +41,8 @@ func TestTruncateBefore(t *testing.T) {
 				t.Errorf("records = %q, want %q", got, want)
 			}
 			if wantFirst > 1 {
-				if err := l.Replay(wantFirst-1, nil); !errors.Is(err, ErrTruncated) {
-					t.Errorf("Replay of deleted records: err = %v, want ErrTruncated", err)
+				if err := l.Replay(wantFirst-1, nil); !errors.Is(err, ErrDeleted) {
+					t.Errorf("Replay of deleted records: err = %v, want ErrDeleted", err)
 				}
 			}
 			if err := l.Close(); err != nil {
@@ -68,8 +68,8 @@ func TestTruncateDuringReplay(t *testing.T) {
 	l := mustOpenSize(t, t.TempDir(), 1)
 	mustAppendLog(t, l, "a", "b", "c")
 	err := l.Replay(1, func(LSN, []byte) error { return l.TruncateBefore(3) })
-	if !errors.Is(err, ErrTruncated) {
-		t.Errorf("err = %v, want ErrTruncated", err)
+	if !errors.Is(err, ErrDeleted) {
+		t.Errorf("err = %v, want ErrDeleted", err)
 	}
 }
 
@@ -98,7 +98,7 @@ func TestConcurrentTruncate(t *testing.T) {
 				want++
 				return nil
 			})
-			if err != nil && !errors.Is(err, ErrTruncated) {
+			if err != nil && !errors.Is(err, ErrDeleted) {
 				t.Error(err)
 			}
 		}
@@ -193,6 +193,15 @@ func TestOpenAtStart(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStartAtZero(t *testing.T) {
+	dir := t.TempDir()
+	if l, err := Open(dir, Options{Start: startAt(0)}); err == nil {
+		l.Close()
+		t.Error("Open accepted LSN 0")
+	}
+	checkFiles(t, dir, nil)
 }
 
 func TestStartRunsUnderLock(t *testing.T) {
