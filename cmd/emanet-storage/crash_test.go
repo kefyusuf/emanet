@@ -159,8 +159,9 @@ const (
 	// A large write is more likely to be interrupted halfway.
 	largeValue = 256 << 10
 
-	// Small segments make the program start new ones often.
-	segmentSize = 1 << 10
+	// A segment this small holds only a few records, so even a short run
+	// splits the log.
+	segmentSize = 128
 )
 
 func newClient(id int) *client {
@@ -379,11 +380,11 @@ func TestKill(t *testing.T) {
 	if acks == 0 || unanswered == 0 {
 		t.Error("no kill arrived while changes were running")
 	}
+	if segments == 0 {
+		t.Error("the log was never split into segments")
+	}
 	// A short run is too small to rely on these.
 	if !testing.Short() && (applied == 0 || opening == 0) {
 		t.Error("no kill arrived between a write and its reply, or while the store was opening")
-	}
-	if !testing.Short() && segments == 0 {
-		t.Error("the log was never split into segments")
 	}
 }
