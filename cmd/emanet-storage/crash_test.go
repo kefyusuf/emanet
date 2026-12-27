@@ -29,53 +29,92 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// startTimeout stops a program that hangs while it starts.
+const startTimeout = 30 * time.Second
+
 // process is the program running as a child process.
 type process struct {
-	cmd     *exec.Cmd
-	addr    string
-	removed bool          // Whether it removed an incomplete record when it started.
-	logged  chan struct{} // Closed at the end of its log.
+	cmd      *exec.Cmd
+	log      *bufio.Scanner
+	addr     string
+	removed  bool          // Whether it removed an incomplete record when it started.
+	openTime time.Duration // How long it took to open the store and listen.
+	logged   chan struct{} // Closed at the end of its log.
 }
 
-func programCommand(dir string) *exec.Cmd {
-	cmd := exec.Command(os.Args[0], "-addr", "127.0.0.1:0", "-data", dir)
-	cmd.Env = append(os.Environ(), runMainEnv+"=1")
-	return cmd
+// launch starts the program and waits until it begins to open the store.
+func launch(t *testing.T, dir string) *process {
+	t.Helper()
+	p := &process{
+		cmd:    exec.Command(os.Args[0], "-addr", "127.0.0.1:0", "-data", dir),
+		logged: make(chan struct{}),
+	}
+	p.cmd.Env = append(os.Environ(), runMainEnv+"=1")
+	stderr, err := p.cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.log = bufio.NewScanner(stderr)
+	if err := p.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.cmd.Process.Kill() })
+	p.await(t, "opening store")
+	return p
+}
+
+// await reads the log until the entry msg.
+func (p *process) await(t *testing.T, msg string) {
+	t.Helper()
+	// The kill ends the log, and so the loop below.
+	timeout := time.AfterFunc(startTimeout, func() { p.cmd.Process.Kill() })
+	defer timeout.Stop()
+	for p.log.Scan() {
+		var entry struct{ Msg, Addr string }
+		if err := json.Unmarshal(p.log.Bytes(), &entry); err != nil {
+			t.Fatalf("the program did not start: %s", p.log.Text())
+		}
+		if strings.HasPrefix(entry.Msg, "removed an incomplete record") {
+			p.removed = true
+		}
+		if entry.Msg == msg {
+			p.addr = entry.Addr
+			return
+		}
+	}
+	t.Fatalf("the program stopped or took over %v before it logged %q: %v", startTimeout, msg, p.cmd.Wait())
 }
 
 // startProcess starts the program and waits until it accepts connections.
 func startProcess(t *testing.T, dir string) *process {
 	t.Helper()
-	p := &process{cmd: programCommand(dir), logged: make(chan struct{})}
-	stderr, err := p.cmd.StderrPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { p.cmd.Process.Kill() })
+	p := launch(t, dir)
+	opening := time.Now()
+	p.await(t, "listening")
+	p.openTime = time.Since(opening)
+	go func() {
+		for p.log.Scan() {
+		}
+		close(p.logged)
+	}()
+	return p
+}
 
-	sc := bufio.NewScanner(stderr)
-	for sc.Scan() {
-		var entry struct{ Msg, Addr string }
-		if err := json.Unmarshal(sc.Bytes(), &entry); err != nil {
-			t.Fatalf("the program did not start: %s", sc.Text())
-		}
-		if strings.HasPrefix(entry.Msg, "removed an incomplete record") {
-			p.removed = true
-		}
-		if entry.Msg == "listening" {
-			p.addr = entry.Addr
-			go func() {
-				io.Copy(io.Discard, stderr)
-				close(p.logged)
-			}()
-			return p
-		}
+// killWhileOpening starts the program and kills it at a random moment within
+// openTime. It reports whether the program was still opening the store.
+func killWhileOpening(t *testing.T, dir string, openTime time.Duration) bool {
+	t.Helper()
+	p := launch(t, dir)
+	time.Sleep(rand.N(openTime))
+	if err := p.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("the program stopped before listening: %v", p.cmd.Wait())
-	return nil
+	opened := false
+	for p.log.Scan() {
+		opened = opened || strings.Contains(p.log.Text(), `"msg":"listening"`)
+	}
+	p.cmd.Wait()
+	return !opened
 }
 
 // kill stops the program with SIGKILL, or TerminateProcess on Windows.
@@ -108,6 +147,7 @@ type client struct {
 	seq     int
 	acked   map[string]state // The last acknowledged state of each key.
 	unknown string           // The key of a change that got no reply, if any.
+	sent    bool             // Whether that change was sent completely.
 	want    state            // What that change would have done.
 	acks    int
 }
@@ -152,10 +192,11 @@ func (c *client) load(t *testing.T, conn net.Conn) error {
 			request, wantReply = encode("SET", key, value), "+OK"
 		}
 
-		c.unknown, c.want = key, after
+		c.unknown, c.want, c.sent = key, after, false
 		if _, err := io.WriteString(conn, request); err != nil {
 			return err
 		}
+		c.sent = true
 		reply, err := br.ReadString('\n')
 		if err != nil {
 			return err
@@ -172,7 +213,8 @@ func (c *client) load(t *testing.T, conn net.Conn) error {
 
 // verify compares every key with its expected state. A change without a reply
 // may have taken effect or not, but from now on its result must not change.
-func (c *client) verify(t *testing.T, conn net.Conn) {
+// verify reports whether such a change took effect.
+func (c *client) verify(t *testing.T, conn net.Conn) (applied bool) {
 	t.Helper()
 	br := bufio.NewReader(conn)
 	for key, want := range c.acked {
@@ -184,6 +226,7 @@ func (c *client) verify(t *testing.T, conn net.Conn) {
 		case got == want:
 		case key == c.unknown && got == c.want:
 			c.acked[key] = got
+			applied = true
 		case key == c.unknown:
 			t.Errorf("%s is %v, want %v or, without a reply, %v", key, got, want, c.want)
 		default:
@@ -191,6 +234,7 @@ func (c *client) verify(t *testing.T, conn net.Conn) {
 		}
 	}
 	c.unknown = ""
+	return applied
 }
 
 func encode(args ...string) string {
@@ -253,19 +297,18 @@ func TestKill(t *testing.T) {
 		numClients   = 8
 		maxLoadTime  = 50 * time.Millisecond
 	)
-	var acks, interrupted, applied, removed int
+	var acks, unanswered, applied, opening, removed int
 	var clients []*client
 	var dir string
+	var openTime time.Duration
 
 	check := func(p *process) {
 		for _, c := range clients {
-			key, want := c.unknown, c.want
 			conn := dial(t, p.addr)
-			c.verify(t, conn)
-			conn.Close()
-			if key != "" && c.acked[key] == want {
+			if c.verify(t, conn) {
 				applied++
 			}
+			conn.Close()
 		}
 		if p.removed {
 			removed++
@@ -281,19 +324,13 @@ func TestKill(t *testing.T) {
 			}
 		}
 
-		if round%4 == 3 {
-			// Kill it while it starts, which can interrupt the recovery.
-			cmd := programCommand(dir)
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			time.Sleep(rand.N(50 * time.Millisecond))
-			cmd.Process.Kill()
-			cmd.Wait()
+		if round%4 == 3 && killWhileOpening(t, dir, openTime) {
+			opening++
 		}
 
 		p := startProcess(t, dir)
 		check(p)
+		openTime = p.openTime
 
 		var killed atomic.Bool
 		var wg sync.WaitGroup
@@ -314,8 +351,8 @@ func TestKill(t *testing.T) {
 		for _, c := range clients {
 			acks += c.acks
 			c.acks = 0
-			if c.unknown != "" {
-				interrupted++
+			if c.unknown != "" && c.sent {
+				unanswered++
 			}
 		}
 		if round%roundsPerLog == roundsPerLog-1 || round == rounds-1 {
@@ -328,9 +365,13 @@ func TestKill(t *testing.T) {
 		}
 	}
 
-	t.Logf("%d rounds: %d acknowledged changes; %d without a reply, of which %d took effect; %d incomplete records removed",
-		rounds, acks, interrupted, applied, removed)
-	if acks == 0 || interrupted == 0 {
-		t.Error("the test did not interrupt any change")
+	t.Logf("%d rounds: %d acknowledged changes; %d sent without a reply; %d took effect without a reply; %d kills while opening the store; %d incomplete records removed",
+		rounds, acks, unanswered, applied, opening, removed)
+	if acks == 0 || unanswered == 0 {
+		t.Error("no kill arrived while changes were running")
+	}
+	// A short run is too small to rely on these.
+	if !testing.Short() && (applied == 0 || opening == 0) {
+		t.Error("no kill arrived between a write and its reply, or while the store was opening")
 	}
 }
