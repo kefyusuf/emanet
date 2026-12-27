@@ -16,7 +16,7 @@ import (
 
 func mustOpen(t *testing.T, dir string) *Store {
 	t.Helper()
-	s, err := Open(dir, wal.Options{})
+	s, err := Open(dir, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestStoreReopen(t *testing.T) {
 
 func TestStoreDeleteMissing(t *testing.T) {
 	log := &fakeLog{}
-	s := newStore(log)
+	s := newStore(log, t.TempDir(), Options{})
 	mustDelete(t, s, "missing", false)
 	if log.appends != 0 {
 		t.Errorf("deleting a missing key appended %d records, want 0", log.appends)
@@ -179,7 +179,7 @@ func TestOpenRefusesInvalidRecord(t *testing.T) {
 
 			// The second attempt shows that the first one released the directory.
 			for range 2 {
-				s, err := Open(dir, wal.Options{})
+				s, err := Open(dir, Options{})
 				if err == nil {
 					s.Close()
 					t.Fatal("Open succeeded, want an error")
@@ -230,6 +230,8 @@ func (l *fakeLog) Append([]byte) (wal.LSN, error) {
 	return wal.LSN(l.appends), nil
 }
 
+func (l *fakeLog) TruncateBefore(wal.LSN) error { return nil }
+
 func (l *fakeLog) Close() error { return nil }
 
 func TestStoreAppendFailure(t *testing.T) {
@@ -240,7 +242,7 @@ func TestStoreAppendFailure(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			log := &fakeLog{}
-			s := newStore(log)
+			s := newStore(log, t.TempDir(), Options{})
 			mustSet(t, s, "k", "v")
 
 			log.err = errDisk
@@ -272,7 +274,7 @@ func TestStoreAppendFailure(t *testing.T) {
 
 func TestStoreGetDuringWrite(t *testing.T) {
 	log := &fakeLog{}
-	s := newStore(log)
+	s := newStore(log, t.TempDir(), Options{})
 	mustSet(t, s, "k", "old")
 
 	log.started, log.release = make(chan struct{}), make(chan struct{})
@@ -305,7 +307,7 @@ func TestStoreGetDuringWrite(t *testing.T) {
 // the map could end up in a different order than the log.
 func TestStoreAppliesInLogOrder(t *testing.T) {
 	log := &fakeLog{started: make(chan struct{}), release: make(chan struct{})}
-	s := newStore(log)
+	s := newStore(log, t.TempDir(), Options{})
 	close(log.release) // Do not hold appends, only report them.
 
 	s.dataMu.RLock() // Stops the first write between the log and the map.

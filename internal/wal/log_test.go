@@ -310,6 +310,18 @@ func (fs *fakeFS) open(path string, flag int) (segmentFile, error) {
 	return f, nil
 }
 
+func (fs *fakeFS) remove(path string) error {
+	name := filepath.Base(path)
+	if err := fs.call("remove " + strings.TrimLeft(strings.TrimSuffix(name, ".wal"), "0")); err != nil {
+		return err
+	}
+	if !fs.files[name].closed {
+		return errors.New("Windows cannot delete an open file")
+	}
+	delete(fs.files, name)
+	return nil
+}
+
 func (fs *fakeFS) syncDir(dir string) error { return fs.call("syncdir " + dir) }
 
 // fakeFile is an in-memory segment in a fakeFS.
@@ -357,7 +369,7 @@ func mustNewLog(t *testing.T, fs *fakeFS, segmentSize int64) *Log {
 	if segmentSize == 0 {
 		segmentSize = DefaultSegmentSize
 	}
-	l, err := newLog(fs, "fake", segmentSize)
+	l, err := newLog(fs, "fake", segmentSize, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +398,7 @@ func TestOpenFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			fs.fail = map[string]error{call: errDisk}
-			if _, err := newLog(fs, "fake", 1); !errors.Is(err, errDisk) {
+			if _, err := newLog(fs, "fake", 1, 1); !errors.Is(err, errDisk) {
 				t.Errorf("err = %v, want %v", err, errDisk)
 			}
 			for name, f := range fs.files {

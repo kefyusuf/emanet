@@ -87,6 +87,7 @@ func TestRunErrors(t *testing.T) {
 		"unexpected argument": {"-data", dir, "extra"},
 		"no connections":      {"-data", dir, "-max-conns", "0"},
 		"no segment size":     {"-data", dir, "-segment-size", "0"},
+		"no snapshot size":    {"-data", dir, "-snapshot-after", "0"},
 		"bad address":         {"-data", dir, "-addr", "127.0.0.1:notaport"},
 		"missing parent":      {"-data", filepath.Join(dir, "a", "b")},
 	} {

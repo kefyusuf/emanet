@@ -47,7 +47,7 @@ func launch(t *testing.T, dir string) *process {
 	t.Helper()
 	p := &process{
 		cmd: exec.Command(os.Args[0], "-addr", "127.0.0.1:0", "-data", dir,
-			"-segment-size", strconv.Itoa(segmentSize)),
+			"-segment-size", strconv.Itoa(segmentSize), "-snapshot-after", strconv.Itoa(snapshotAfter)),
 		logged: make(chan struct{}),
 	}
 	p.cmd.Env = append(os.Environ(), runMainEnv+"=1")
@@ -162,6 +162,10 @@ const (
 	// A segment this small holds only a few records, so even a short run
 	// splits the log.
 	segmentSize = 128
+
+	// The first snapshot starts after a few changes, and later ones whenever
+	// the changes are as large as the last snapshot.
+	snapshotAfter = 128
 )
 
 func newClient(id int) *client {
@@ -283,6 +287,16 @@ func dial(t *testing.T, addr string) net.Conn {
 	return conn
 }
 
+// list returns the paths of the files in dir that match pattern, in order.
+func list(t *testing.T, dir, pattern string) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, pattern))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return paths
+}
+
 // TestKill kills the program at random moments under load and checks that no
 // acknowledged change is lost.
 //
@@ -302,7 +316,9 @@ func TestKill(t *testing.T) {
 		numClients   = 8
 		maxLoadTime  = 50 * time.Millisecond
 	)
-	var acks, unanswered, applied, opening, removed, segments int
+	var acks, unanswered, applied, opening, removed int
+	var snapshots, interrupted int // Logs with a snapshot, kills during one.
+	var split, truncated int       // Logs with new segments, with deleted ones.
 	var clients []*client
 	var dir string
 	var openTime time.Duration
@@ -352,6 +368,9 @@ func TestKill(t *testing.T) {
 		killed.Store(true)
 		p.kill(t)
 		wg.Wait()
+		if len(list(t, dir, "snapshot.tmp")) > 0 {
+			interrupted++
+		}
 
 		for _, c := range clients {
 			acks += c.acks
@@ -364,27 +383,34 @@ func TestKill(t *testing.T) {
 			p := startProcess(t, dir)
 			check(p)
 			p.kill(t)
-			files, err := filepath.Glob(filepath.Join(dir, "*.wal"))
-			if err != nil {
-				t.Fatal(err)
+			// Segments are named after their first LSN.
+			segments := list(t, dir, "*.wal")
+			const first = "00000000000000000001.wal"
+			if filepath.Base(segments[len(segments)-1]) != first {
+				split++
 			}
-			segments += len(files) - 1 // The first one is always there.
+			if filepath.Base(segments[0]) != first {
+				truncated++
+			}
+			if len(list(t, dir, "*.snapshot")) > 0 {
+				snapshots++
+			}
 		}
 		if t.Failed() {
 			t.Fatalf("stopped in round %d", round+1)
 		}
 	}
 
-	t.Logf("%d rounds: %d acknowledged changes; %d sent without a reply; %d took effect without a reply; %d kills while opening the store; %d incomplete records removed; %d segments added",
-		rounds, acks, unanswered, applied, opening, removed, segments)
+	t.Logf("%d rounds: %d acknowledged changes; %d sent without a reply; %d took effect without a reply; %d kills while opening the store; %d incomplete records removed; %d kills during a snapshot; of the logs, %d were split, %d have a snapshot, and %d had segments deleted",
+		rounds, acks, unanswered, applied, opening, removed, interrupted, split, snapshots, truncated)
 	if acks == 0 || unanswered == 0 {
 		t.Error("no kill arrived while changes were running")
 	}
-	if segments == 0 {
-		t.Error("the log was never split into segments")
+	if split == 0 || snapshots == 0 || truncated == 0 {
+		t.Error("no log was split, or no snapshot was taken, or no segment was deleted")
 	}
 	// A short run is too small to rely on these.
-	if !testing.Short() && (applied == 0 || opening == 0) {
-		t.Error("no kill arrived between a write and its reply, or while the store was opening")
+	if !testing.Short() && (applied == 0 || opening == 0 || interrupted == 0) {
+		t.Error("no kill arrived between a write and its reply, while the store was opening, or during a snapshot")
 	}
 }

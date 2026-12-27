@@ -115,7 +115,7 @@ func TestRecoveryFailure(t *testing.T) {
 			fs := newFakeFS()
 			fs.files[segmentName(1)] = &fakeFile{fs: fs, data: rawRecord(1, nil)[:5]}
 			fs.fail = map[string]error{call: errDisk}
-			if _, err := newLog(fs, "fake", DefaultSegmentSize); !errors.Is(err, errDisk) {
+			if _, err := newLog(fs, "fake", DefaultSegmentSize, 1); !errors.Is(err, errDisk) {
 				t.Errorf("err = %v, want %v", err, errDisk)
 			}
 		})

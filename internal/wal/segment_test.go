@@ -282,6 +282,7 @@ func TestOpenRefusesDamagedSegments(t *testing.T) {
 		{"wrong records in last segment", func(f map[string][]byte) { f[segmentName(5)] = records(6, "f") },
 			segmentName(5) + " at offset 0"},
 		{"short name", func(f map[string][]byte) { f["7.wal"] = nil }, "7.wal"},
+		{"LSN 0", func(f map[string][]byte) { f[segmentName(0)] = nil }, segmentName(0)},
 		{"unknown name", func(f map[string][]byte) { f["copy.wal"] = nil }, "copy.wal"},
 		{"number too large", func(f map[string][]byte) { f["99999999999999999999.wal"] = nil }, "99999999999999999999.wal"},
 	}

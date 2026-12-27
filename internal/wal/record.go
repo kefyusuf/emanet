@@ -30,6 +30,9 @@ var (
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
+// RecordSize returns how many bytes a record with payload takes in the log.
+func RecordSize(payload []byte) int64 { return headerSize + int64(len(payload)) }
+
 // appendRecord appends an encoded record to dst and returns the extended slice.
 //
 // Layout, little-endian:
