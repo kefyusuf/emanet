@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -209,15 +210,16 @@ func TestStoreClosed(t *testing.T) {
 	}
 }
 
-// fakeLog counts appends and can fail or block them.
+// fakeLog keeps the payloads of each batch and can fail or block it.
 type fakeLog struct {
-	appends int
-	err     error         // Returned by the next Append only.
-	started chan struct{} // If set, Append signals it and then waits for release.
+	appends int // Records.
+	batches [][]string
+	err     error         // Returned by the next AppendBatch only.
+	started chan struct{} // If set, AppendBatch signals it and then waits for release.
 	release chan struct{}
 }
 
-func (l *fakeLog) Append([]byte) (wal.LSN, error) {
+func (l *fakeLog) AppendBatch(payloads [][]byte) (wal.LSN, error) {
 	if l.started != nil {
 		l.started <- struct{}{}
 		<-l.release
@@ -226,8 +228,14 @@ func (l *fakeLog) Append([]byte) (wal.LSN, error) {
 		l.err = nil
 		return 0, err
 	}
-	l.appends++
-	return wal.LSN(l.appends), nil
+	first := wal.LSN(l.appends + 1)
+	l.appends += len(payloads)
+	var batch []string
+	for _, p := range payloads {
+		batch = append(batch, string(p))
+	}
+	l.batches = append(l.batches, batch)
+	return first, nil
 }
 
 func (l *fakeLog) Sync() error { return nil }
@@ -359,4 +367,158 @@ func TestStoreRemovedBytes(t *testing.T) {
 		t.Errorf("RemovedBytes() = %d, want 4", got)
 	}
 	checkGet(t, s, "k", "v", true)
+}
+
+// queued starts each call while a commit is running, in this order. It returns
+// after release ends that commit and all calls have returned.
+func queued(t *testing.T, s *Store, log *fakeLog, release func(), calls ...func()) {
+	t.Helper()
+	log.started, log.release = make(chan struct{}), make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() { s.Set("first", "") })
+	<-log.started
+	for i, call := range calls {
+		wg.Go(call)
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+			s.queueMu.Lock()
+			n := len(s.queue)
+			s.queueMu.Unlock()
+			if n == i+1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d changes are waiting, want %d", n, i+1)
+			}
+		}
+	}
+	release()
+	close(log.release)
+	go func() {
+		for range log.started {
+		}
+	}()
+	wg.Wait()
+	close(log.started)
+	log.started = nil
+}
+
+func TestGroupCommit(t *testing.T) {
+	log := &fakeLog{}
+	s := newStore(log, t.TempDir(), Options{})
+	mustSet(t, s, "old", "")
+
+	set := func(key, value string) func() {
+		return func() {
+			if err := s.Set(key, value); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	del := func(key string, want bool) func() {
+		return func() {
+			if got, err := s.Delete(key); got != want || err != nil {
+				t.Errorf("Delete(%q) = %v, %v, want %v", key, got, err, want)
+			}
+		}
+	}
+	queued(t, s, log, func() { checkGet(t, s, "a", "", false) },
+		set("a", "1"), del("a", true), del("a", false), set("a", "2"),
+		del("missing", false), del("old", true), set("b", "3"))
+
+	// A delete of a missing key writes nothing.
+	want := []string{
+		string(encodeOp(op{kind: opSet, key: "a", value: "1"})),
+		string(encodeOp(op{kind: opDelete, key: "a"})),
+		string(encodeOp(op{kind: opSet, key: "a", value: "2"})),
+		string(encodeOp(op{kind: opDelete, key: "old"})),
+		string(encodeOp(op{kind: opSet, key: "b", value: "3"})),
+	}
+	if len(log.batches) != 3 || !slices.Equal(log.batches[2], want) {
+		t.Errorf("batches = %q, want %q as the third and last", log.batches, want)
+	}
+	checkData(t, s, map[string]string{"first": "", "a": "2", "b": "3"})
+
+	// The queue is empty again, so the next change must not wait for anyone.
+	mustSet(t, s, "c", "4")
+}
+
+func TestGroupCommitFailure(t *testing.T) {
+	errDisk := errors.New("disk failure")
+	log := &fakeLog{}
+	s := newStore(log, t.TempDir(), Options{})
+	mustSet(t, s, "a", "old")
+
+	fails := func(call func() error) func() {
+		return func() {
+			if err := call(); !errors.Is(err, errDisk) {
+				t.Errorf("err = %v, want %v", err, errDisk)
+			}
+		}
+	}
+	del := func() error {
+		existed, err := s.Delete("a")
+		if existed {
+			t.Error("a failed Delete reports that the key existed")
+		}
+		return err
+	}
+	s.log = &failSecondLog{fakeLog: log, err: errDisk}
+	queued(t, s, log, func() {},
+		fails(func() error { return s.Set("b", "new") }),
+		fails(del),
+		fails(del), // Missing only because of the change before it.
+	)
+	checkData(t, s, map[string]string{"first": "", "a": "old"})
+	fails(func() error { return s.Set("later", "") })()
+}
+
+// failSecondLog fails every batch after the first one.
+type failSecondLog struct {
+	*fakeLog
+	calls int
+	err   error
+}
+
+func (l *failSecondLog) AppendBatch(payloads [][]byte) (wal.LSN, error) {
+	if l.calls++; l.calls > 1 {
+		return 0, l.err
+	}
+	return l.fakeLog.AppendBatch(payloads)
+}
+
+func TestCloseDuringWrites(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	const writers = 8
+	acked := make([]int, writers)
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Go(func() {
+			for i := 1; ; i++ {
+				err := s.Set(fmt.Sprint(w), fmt.Sprint(i))
+				if errors.Is(err, ErrClosed) {
+					return
+				}
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				acked[w] = i
+			}
+		})
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := s.Close(); err != nil {
+		t.Error(err)
+	}
+	wg.Wait()
+
+	s = mustOpen(t, dir)
+	for w, n := range acked {
+		if n == 0 {
+			t.Errorf("writer %d had no successful write", w)
+			continue
+		}
+		checkGet(t, s, fmt.Sprint(w), fmt.Sprint(n), true)
+	}
 }

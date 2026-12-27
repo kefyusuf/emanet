@@ -171,6 +171,26 @@ func TestForcedSyncFailure(t *testing.T) {
 	}
 }
 
+// damage changes any of the records in tail in place, as a power loss can. Their
+// payloads must be shorter than 256 bytes.
+func damage(rng *rand.Rand, tail []byte) {
+	for rest := tail; len(rest) > 0; {
+		n := headerSize + int(rest[0])
+		record := rest[:n]
+		rest = rest[n:]
+		switch rng.IntN(5) {
+		case 0:
+			clear(record)
+		case 1:
+			clear(record[rng.IntN(n):])
+		case 2:
+			clear(record[:rng.IntN(n)])
+		case 3:
+			record[rng.IntN(n)] ^= 1
+		}
+	}
+}
+
 // TestPowerLoss writes records, some of them synced, and then loses or damages
 // any of the unsynced ones.
 func TestPowerLoss(t *testing.T) {
@@ -194,21 +214,7 @@ func TestPowerLoss(t *testing.T) {
 		s := l.last()
 		data := fs.files[segmentName(s.first)].data
 		tail := data[s.size-l.unsyncedBytes:]
-		for rest := tail; len(rest) > 0; {
-			n := headerSize + int(rest[0]) // Payloads here are short.
-			record := rest[:n]
-			rest = rest[n:]
-			switch rng.IntN(5) {
-			case 0:
-				clear(record)
-			case 1:
-				clear(record[rng.IntN(n):])
-			case 2:
-				clear(record[:rng.IntN(n)])
-			case 3:
-				record[rng.IntN(n)] ^= 1
-			}
-		}
+		damage(rng, tail)
 		if rng.IntN(3) == 0 {
 			fs.files[segmentName(s.first)].data = data[:len(data)-rng.IntN(len(tail)+1)]
 		}
@@ -345,5 +351,142 @@ func TestGapBeforeUnsyncedRecord(t *testing.T) {
 	fs.files[segmentName(1)] = &fakeFile{fs: fs, data: data}
 	if _, err := newLog(fs, "fake", DefaultSegmentSize, 1); !errors.Is(err, errCorrupt) {
 		t.Errorf("err = %v, want errCorrupt", err)
+	}
+}
+
+func batch(payloads ...string) (b [][]byte) {
+	for _, p := range payloads {
+		b = append(b, []byte(p))
+	}
+	return b
+}
+
+func TestAppendBatch(t *testing.T) {
+	fs := newFakeFS()
+	l := mustNewLog(t, fs, twoRecords)
+	mustAppendLog(t, l, "a")
+	fs.calls = nil
+	if lsn, err := l.AppendBatch(batch("b", "c", "d")); lsn != 2 || err != nil {
+		t.Errorf("AppendBatch = (%d, %v), want (2, nil)", lsn, err)
+	}
+	// The first segment has room for one more record.
+	checkCalls(t, fs, "write", "sync", "create 3", "syncdir fake", "write", "write", "sync")
+
+	if _, err := l.AppendBatch(append(batch("e"), make([]byte, maxPayloadSize+1))); !errors.Is(err, errTooLarge) {
+		t.Errorf("err = %v, want errTooLarge", err)
+	}
+	checkCalls(t, fs) // Not even the first record is written.
+	mustAppendLog(t, l, "e")
+	want := []string{"1:a", "2:b", "3:c", "4:d", "5:e"}
+	if got := replay(t, l, 1); !slices.Equal(got, want) {
+		t.Errorf("records = %q, want %q", got, want)
+	}
+	l.Close()
+	if got := replay(t, mustNewLog(t, fs, twoRecords), 1); !slices.Equal(got, want) {
+		t.Errorf("records after reopening = %q, want %q", got, want)
+	}
+}
+
+func TestAppendBatchLimits(t *testing.T) {
+	fs := newFakeFS()
+	l := mustNewLog(t, fs, 0)
+	fs.calls = nil
+	if _, err := l.AppendBatch(make([][]byte, maxUnsynced+2)); err != nil {
+		t.Fatal(err)
+	}
+	if i := slices.Index(fs.calls, "sync"); i != maxUnsynced+1 {
+		t.Errorf("first sync after %d records, want %d", i, maxUnsynced+1)
+	}
+	if last := fs.calls[len(fs.calls)-2:]; !slices.Equal(last, []string{"write", "sync"}) {
+		t.Errorf("last calls = %q, want a write and a sync", last)
+	}
+	l.Close()
+}
+
+// No record of a failed batch may be returned, even if some were synced because
+// the batch needed a new segment.
+func TestAppendBatchFailure(t *testing.T) {
+	errDisk := errors.New("disk error")
+	for _, interval := range []time.Duration{0, time.Hour} {
+		for _, call := range []string{"write", "sync", "create", "syncdir"} {
+			t.Run(fmt.Sprint(call, " ", interval), func(t *testing.T) {
+				fs := newFakeFS()
+				l := mustNewLog(t, fs, twoRecords)
+				l.syncInterval = interval
+				mustAppendLog(t, l, "a")
+				fs.fail = map[string]error{call: errDisk}
+				if _, err := l.AppendBatch(batch("b", "c", "d", "e")); !errors.Is(err, errDisk) {
+					t.Fatalf("err = %v, want %v", err, errDisk)
+				}
+				fs.fail = nil
+				if got, want := replay(t, l, 1), []string{"1:a"}; !slices.Equal(got, want) {
+					t.Errorf("records = %q, want %q", got, want)
+				}
+				// With an interval, record 1 is lost unless the new segment
+				// caused a sync before the failure.
+				lost := interval > 0 && (call == "write" || call == "sync")
+				if err := l.Close(); (err != nil) != lost {
+					t.Errorf("Close: err = %v, want an error = %v", err, lost)
+				}
+				for name, f := range fs.files {
+					if !f.closed {
+						t.Errorf("%s is still open", name)
+					}
+				}
+				if got := replay(t, mustNewLog(t, fs, twoRecords), 1); got[0] != "1:a" {
+					t.Errorf("records after reopening = %q", got)
+				}
+			})
+		}
+	}
+}
+
+// TestPowerLossDuringBatch loses or damages any record of a batch that was not
+// acknowledged.
+func TestPowerLossDuringBatch(t *testing.T) {
+	for seed := range uint64(2000) {
+		rng := rand.New(rand.NewPCG(seed, 1))
+		fs := newFakeFS()
+		l := mustNewLog(t, fs, 500)
+		var all []string
+		next := func() (b [][]byte) {
+			for range 1 + rng.IntN(8) {
+				p := strings.Repeat(string(rune('a'+len(all)%26)), rng.IntN(60))
+				b = append(b, []byte(p))
+				all = append(all, fmt.Sprintf("%d:%s", len(all)+1, p))
+			}
+			return b
+		}
+		for range rng.IntN(4) {
+			if _, err := l.AppendBatch(next()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		acked := len(all)
+		sizes := map[string]int{}
+		for name, f := range fs.files {
+			sizes[name] = len(f.data)
+		}
+		fs.fail = map[string]error{"sync": errors.New("power loss")}
+		if _, err := l.AppendBatch(next()); err == nil {
+			t.Fatal("the batch was acknowledged")
+		}
+		fs.fail = nil
+		for name, f := range fs.files {
+			tail := f.data[sizes[name]:]
+			damage(rng, tail)
+			if rng.IntN(3) == 0 {
+				f.data = f.data[:len(f.data)-rng.IntN(len(tail)+1)]
+			}
+		}
+
+		after, err := newLog(fs, "fake", 500, 1)
+		if err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		got := replay(t, after, 1)
+		if len(got) < acked || !slices.Equal(got, all[:min(len(got), len(all))]) {
+			t.Fatalf("seed %d: %d records acknowledged; got %q of %q", seed, acked, got, all)
+		}
 	}
 }
