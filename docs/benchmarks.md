@@ -10,35 +10,55 @@ other hardware.
 - System: Docker Desktop on Windows 11, WSL2 kernel 6.18.33.2, Go 1.27.5
 - File system: overlay inside the WSL2 virtual machine. An `fsync` goes through
   the virtual disk, so it is slower than on the hardware itself.
-- About 17 other containers were running, so the results vary between runs.
+- About 14 to 17 other containers were running. The disk sometimes stalled, so
+  the slowest runs say more about the machine than about the store.
 
 ## SET over TCP
 
 The server and the clients run in one process and talk over loopback. Each
 client waits for a reply before it sends the next command. Values are 100 bytes,
-and each client writes 1000 different keys. Every setting ran three times for
-about 8 seconds or longer. The table shows the lowest and highest result.
+and each client writes 1000 different keys.
+
+"Before" is commit `c298fe3`, in which each change waited for its own `fsync`.
+"After" has group commit: changes that arrive during an `fsync` share the next
+one. Both versions ran in turns, seven times each. The table shows the median,
+with the lowest and highest result in parentheses. This is one turn:
 
 ```sh
-go test -timeout 20m -run xxx -bench Set -benchtime 8s -count 3 ./internal/kvserver
+go test -run xxx -bench Set -benchtime 2s ./internal/kvserver
 ```
 
-| `-sync-interval` | Clients | SET/s | p50 (ms) | p99 (ms) | Slowest (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 0 (default) | 1 | 80–162 | 4.4–8.2 | 25–53 | 45–115 |
-| 0 (default) | 8 | 192–210 | 35–36 | 95–107 | 120–924 |
-| 0 (default) | 64 | 53–221 | 283–312 | 353–27,048 | 357–27,354 |
-| 1s | 1 | 27,782–32,100 | 0.020–0.021 | 0.11–0.16 | 18–62 |
-| 1s | 8 | 41,527–48,027 | 0.064–0.072 | 1.7–2.3 | 48–114 |
-| 1s | 64 | 37,341–52,330 | 0.30–0.43 | 16–35 | 190–1,410 |
+By default, every change is synced before the reply:
 
-- By default, each change waits for its own `fsync`, one after the other. More
-  clients therefore mostly add waiting time. Group commit should improve this.
-- In one run with 64 clients, writes stalled for about 27 seconds. The cause is
-  unknown. The other two runs had a p99 of 353 ms and 1,112 ms.
-- With an interval of 1s, the log synced much more often than once a second at
-  this load, because it allows at most 2048 unsynced records. At 30,000 SET/s,
-  that is about 15 syncs per second.
+| Clients | Version | SET/s | p50 (ms) | p99 (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | before | 230 (130–250) | 4.2 (3.9–7.5) | 8.0 (4.9–20) |
+| 1 | after | 230 (24–247) | 4.1 (3.9–38) | 6.9 (5.1–189) |
+| 8 | before | 221 (37–243) | 34 (33–186) | 72 (37–1,118) |
+| 8 | after | 946 (49–982) | 8.3 (8.0–138) | 12 (10–359) |
+| 64 | before | 224 (48–253) | 276 (253–1,441) | 343 (273–1,695) |
+| 64 | after | 6,758 (789–7,461) | 9.0 (8.4–66) | 15 (11–160) |
+
+With `-sync-interval 1s`:
+
+| Clients | Version | SET/s | p50 (ms) | p99 (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | before | 39,504 (23,501–45,117) | 0.017 (0.016–0.020) | 0.081 (0.066–0.10) |
+| 1 | after | 38,312 (26,569–42,925) | 0.020 (0.017–0.022) | 0.079 (0.071–0.14) |
+| 8 | before | 45,120 (26,568–48,903) | 0.10 (0.10–0.11) | 0.95 (0.91–1.2) |
+| 8 | after | 36,405 (27,304–40,254) | 0.13 (0.13–0.14) | 1.2 (1.0–3.0) |
+| 64 | before | 82,905 (17,347–90,189) | 0.24 (0.21–0.36) | 6.9 (5.6–53) |
+| 64 | after | 77,540 (47,566–108,560) | 0.42 (0.40–0.49) | 7.4 (5.2–16) |
+
+- By default, throughput now grows with the number of clients: 4 times as much
+  with 8 clients, and 30 times with 64. A single client has nothing to share.
+- A client often waits for two syncs: the running one, and then its own.
+- One sync covers at most 2048 changes or about 1 MiB, so large values share
+  less.
+- With an interval, there is usually no sync to share, and the queue adds some
+  work. The median throughput fell by 19% with 8 clients and by 6% with 64.
+- With an interval of 1s, the log still syncs much more often than once a second
+  at this load, because it allows at most 2048 unsynced records.
 
 ## Pause at the start of a snapshot
 

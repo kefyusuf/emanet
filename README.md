@@ -4,8 +4,7 @@ A durable job queue platform in Go, built from scratch to learn how its parts
 work. *Emanet* is Turkish for something entrusted to your care: a job the
 system has accepted must not be lost.
 
-> **Status:** phase 1 in progress. The key-value store works;
-> group commit is missing.
+> **Status:** the key-value store of phase 1 works. The message broker is next.
 > This is a learning project, not intended for production use.
 
 ## Planned architecture
@@ -29,7 +28,8 @@ redis-cli -p 7379 SET greeting hello
 ```
 
 It supports `PING`, `GET`, `SET key value`, and `DEL key`, without options.
-`SET` and `DEL` reply after the change has been synced to disk. With
+`SET` and `DEL` reply after the change has been synced to disk. Changes that
+arrive at the same time share a sync. With
 `-sync-interval 1s`, they reply earlier and the log is synced within a second,
 so a power loss can remove recent changes. See the
 [benchmarks](docs/benchmarks.md).
