@@ -53,10 +53,10 @@ type Store struct {
 }
 
 // Open opens the store in dir and loads its contents from the log. See wal.Open
-// for how it treats dir and a damaged log. If a record is not a valid
+// for how it treats dir, opts, and a damaged log. If a record is not a valid
 // operation, Open returns an error.
-func Open(dir string) (*Store, error) {
-	log, err := wal.Open(dir)
+func Open(dir string, opts wal.Options) (*Store, error) {
+	log, err := wal.Open(dir, opts)
 	if err != nil {
 		return nil, fmt.Errorf("kv: open log: %w", err)
 	}

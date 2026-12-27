@@ -1,12 +1,13 @@
 package wal
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 )
 
@@ -21,36 +22,39 @@ var ErrClosed = errors.New("wal: log is closed")
 var ErrLocked = errors.New("wal: directory is in use")
 
 const (
-	// segmentName is the segment file, named after the LSN of its first record.
-	segmentName = "00000000000000000001.wal"
+	// DefaultSegmentSize is the segment size if Options does not set one.
+	DefaultSegmentSize = 64 << 20
 
 	// lockName is the lock file. It is never deleted: another process could
 	// lock the deleted file while a third one locks its replacement.
 	lockName = "LOCK"
 )
 
-// segmentFile is the part of *os.File that a Log uses. Tests replace it to
-// inject errors.
-type segmentFile interface {
-	io.ReaderAt
-	io.WriterAt
-	io.Closer
-	Sync() error
-	Truncate(size int64) error
+// Options configures a Log. The zero value uses the defaults.
+type Options struct {
+	// SegmentSize is the largest size of a segment file in bytes. A record that
+	// is larger gets its own segment. 0 means DefaultSegmentSize.
+	SegmentSize int64
 }
 
-// Log is an append-only log stored in one segment file. Its methods are safe
-// for concurrent use.
+// Log is an append-only log stored in one or more segment files. Its methods
+// are safe for concurrent use.
+//
+// A segment is complete and durable before the next one is created. Only the
+// last one can therefore end in an incomplete record.
 type Log struct {
-	path string
-	lock io.Closer // Keeps other logs out of the directory.
+	fs          fileSystem
+	dir         string
+	segmentSize int64
+	lock        io.Closer // Keeps other logs out of the directory.
 
-	mu   sync.Mutex
-	file segmentFile
-	size int64  // Bytes of acknowledged records.
-	next LSN    // LSN of the next record.
-	buf  []byte // Reused to encode records.
-	err  error  // Set once the log can no longer accept records.
+	mu sync.Mutex
+	// segments is never empty, and each one continues the one before it. All
+	// files stay open, so that Close also stops a running Replay.
+	segments []segment
+	next     LSN    // LSN of the next record.
+	buf      []byte // Reused to encode records.
+	err      error  // Set once the log can no longer accept records.
 
 	removed int64 // Bytes removed by recovery. Set only by Open.
 }
@@ -60,14 +64,21 @@ type Log struct {
 // Open returns ErrLocked if it is in use.
 //
 // A crash can leave an incomplete record at the end of the log. Open removes it
-// and RemovedBytes reports its size. For any other damage, Open returns an
-// error and does not change the segment.
-func Open(dir string) (_ *Log, err error) {
+// and RemovedBytes reports its size. For any other damage, or if a segment is
+// missing before the last one, Open returns an error and does not change the
+// segments. It cannot detect that the last segment is missing.
+func Open(dir string, opts Options) (_ *Log, err error) {
+	if opts.SegmentSize < 0 {
+		return nil, errors.New("wal: segment size is negative")
+	}
+	if opts.SegmentSize == 0 {
+		opts.SegmentSize = DefaultSegmentSize
+	}
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("wal: create directory: %w", err)
 	}
 
-	// Take the lock before touching the segment.
+	// Take the lock before touching the segments.
 	lock, err := lockFile(filepath.Join(dir, lockName))
 	if err != nil {
 		return nil, fmt.Errorf("wal: lock directory: %w", err)
@@ -78,60 +89,101 @@ func Open(dir string) (_ *Log, err error) {
 		}
 	}()
 
-	path := filepath.Join(dir, segmentName)
-	// O_APPEND is not used because Windows cannot truncate a file opened with it.
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("wal: open segment: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			f.Close()
-		}
-	}()
-
-	l, err := newLog(f, path)
+	l, err := newLog(osFS{}, dir, opts.SegmentSize)
 	if err != nil {
 		return nil, err
 	}
 	l.lock = lock
+	return l, nil
+}
+
+// newLog opens the segments in dir, or creates the first one. It verifies
+// their records and removes an incomplete last record.
+func newLog(fs fileSystem, dir string, segmentSize int64) (_ *Log, err error) {
+	l := &Log{fs: fs, dir: dir, segmentSize: segmentSize, next: 1}
+	defer func() {
+		if err != nil {
+			l.closeSegments()
+		}
+	}()
+
+	firsts, err := listSegments(fs, dir)
+	if err != nil {
+		return nil, err
+	}
+	for i, first := range firsts {
+		if err := l.openSegment(first, i == len(firsts)-1); err != nil {
+			return nil, err
+		}
+	}
+	if len(firsts) == 0 {
+		if err := l.addSegment(os.O_RDWR | os.O_CREATE | os.O_EXCL); err != nil {
+			return nil, err
+		}
+	}
+
+	// A previous process may have written records and stopped before syncing
+	// them. Make them durable before anyone can read them. This also makes a
+	// cut by recoverTail durable before new records replace it. Older segments
+	// were synced before the last one was created.
+	if err := l.last().file.Sync(); err != nil {
+		return nil, fmt.Errorf("wal: sync segment: %w", err)
+	}
 
 	// A new file or directory survives a power loss only after the directory
-	// that lists it is synced. An earlier Open may have stopped before doing
+	// that lists it is synced. A previous process may have stopped before doing
 	// this, so do it every time.
 	for _, d := range []string{dir, filepath.Dir(filepath.Clean(dir))} {
-		if err := syncDir(d); err != nil {
+		if err := fs.syncDir(d); err != nil {
 			return nil, fmt.Errorf("wal: sync directory: %w", err)
 		}
 	}
 	return l, nil
 }
 
-// newLog verifies the records in f, removes an incomplete last record, and
-// returns a log that appends to f.
-func newLog(f segmentFile, path string) (*Log, error) {
-	l := &Log{path: path, file: f, next: 1}
-	r := io.NewSectionReader(f, 0, 1<<63-1)
-	err := l.scan(r, func(lsn LSN, payload []byte) error {
-		l.next = lsn + 1
-		l.size += headerSize + int64(len(payload))
-		return nil
-	})
-	if errors.Is(err, errTruncated) || errors.Is(err, errCorrupt) {
-		err = l.recoverTail(err)
+// openSegment opens the existing segment that starts at first and verifies its
+// records. Only the last segment may end in an incomplete record.
+func (l *Log) openSegment(first LSN, isLast bool) error {
+	if first != l.next {
+		// A segment is missing, or the one before this lost its end.
+		return fmt.Errorf("%w: %s: first LSN is %d, want %d",
+			errCorrupt, filepath.Join(l.dir, segmentName(first)), first, l.next)
 	}
-	if err != nil {
-		return nil, err
+	flag := os.O_RDONLY
+	if isLast {
+		// O_APPEND is not used because Windows cannot truncate a file opened
+		// with it.
+		flag = os.O_RDWR
+	}
+	if err := l.addSegment(flag); err != nil {
+		return err
 	}
 
-	// A previous process may have written records and stopped before syncing
-	// them. Make them durable before anyone can read them. This also makes a
-	// cut by recoverTail durable before new records replace it.
-	if err := f.Sync(); err != nil {
-		return nil, fmt.Errorf("wal: sync segment: %w", err)
+	s := l.last()
+	err := s.scan(math.MaxInt64, func(lsn LSN, payload []byte) error {
+		l.next = lsn + 1
+		s.size += headerSize + int64(len(payload))
+		return nil
+	})
+	if isLast && (errors.Is(err, errTruncated) || errors.Is(err, errCorrupt)) {
+		err = l.recoverTail(err)
 	}
-	return l, nil
+	return err
 }
+
+// addSegment opens the segment that starts at l.next and makes it the last one.
+func (l *Log) addSegment(flag int) error {
+	path := filepath.Join(l.dir, segmentName(l.next))
+	f, err := l.fs.open(path, flag)
+	if err != nil {
+		return fmt.Errorf("wal: open segment: %w", err)
+	}
+	l.segments = append(l.segments, segment{path: path, first: l.next, file: f})
+	return nil
+}
+
+// last returns the segment that Append writes to.
+func (l *Log) last() *segment { return &l.segments[len(l.segments)-1] }
 
 // RemovedBytes returns the size of the incomplete record that Open removed, or
 // 0 if the log was intact.
@@ -141,8 +193,8 @@ func (l *Log) RemovedBytes() int64 { return l.removed }
 // returns without an error.
 //
 // If a write or sync fails, the state of the file is unknown, so this and
-// every later Append returns an error. A failed record may still be present
-// after the log is reopened.
+// every later Append returns an error. The same happens if a new segment cannot
+// be created. A failed record may still be present after the log is reopened.
 func (l *Log) Append(payload []byte) (LSN, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -157,20 +209,41 @@ func (l *Log) Append(payload []byte) (LSN, error) {
 	}
 	l.buf = record
 
-	if _, err := l.file.WriteAt(record, l.size); err != nil {
+	if size := l.last().size; size > 0 && size+int64(len(record)) > l.segmentSize {
+		if err := l.startSegment(); err != nil {
+			l.err = err
+			return 0, l.err
+		}
+	}
+	s := l.last()
+	if _, err := s.file.WriteAt(record, s.size); err != nil {
 		l.err = fmt.Errorf("wal: write segment: %w", err)
 		return 0, l.err
 	}
 	// Do not retry a failed sync. The kernel may have dropped the unwritten
 	// data, and a second sync could then succeed without storing it.
-	if err := l.file.Sync(); err != nil {
+	if err := s.file.Sync(); err != nil {
 		l.err = fmt.Errorf("wal: sync segment: %w", err)
 		return 0, l.err
 	}
 
-	l.size += int64(len(record))
+	s.size += int64(len(record))
 	l.next++
 	return lsn, nil
+}
+
+// startSegment creates the next segment. Every record in the current one is
+// already durable.
+func (l *Log) startSegment() error {
+	if err := l.addSegment(os.O_RDWR | os.O_CREATE | os.O_EXCL); err != nil {
+		return err
+	}
+	// Without this, a power loss could remove the file and the acknowledged
+	// records in it.
+	if err := l.fs.syncDir(l.dir); err != nil {
+		return fmt.Errorf("wal: sync directory: %w", err)
+	}
+	return nil
 }
 
 // Replay calls fn in order for each record with an LSN of at least from. It
@@ -179,46 +252,29 @@ func (l *Log) Append(payload []byte) (LSN, error) {
 // Replay has read every record, Replay returns ErrClosed. fn may keep payload.
 func (l *Log) Replay(from LSN, fn func(lsn LSN, payload []byte) error) error {
 	l.mu.Lock()
-	size, err := l.size, l.err
+	segments, err := slices.Clone(l.segments), l.err
 	l.mu.Unlock()
 	if errors.Is(err, ErrClosed) {
 		return err
 	}
 
-	// Read without the lock, so a slow fn does not block Append. Bytes before
-	// size never change.
-	return l.scan(io.NewSectionReader(l.file, 0, size), func(lsn LSN, payload []byte) error {
-		if lsn < from {
-			return nil
+	// Read without the lock, so a slow fn does not block Append. The copied
+	// sizes cover only acknowledged records, and those never change.
+	for i, s := range segments {
+		if i+1 < len(segments) && segments[i+1].first <= from {
+			continue // All records in s are older than from.
 		}
-		return fn(lsn, payload)
-	})
-}
-
-// scan reads records from r until a clean end and calls fn for each one. It
-// checks that LSNs start at 1 and have no gaps.
-func (l *Log) scan(r io.Reader, fn func(LSN, []byte) error) error {
-	br := bufio.NewReaderSize(r, 64<<10)
-	var offset int64
-	for want := LSN(1); ; want++ {
-		n, payload, err := readRecord(br)
-		if err == io.EOF {
-			return nil
-		}
-		if errors.Is(err, os.ErrClosed) {
-			return ErrClosed // Close was called during Replay.
-		}
+		err := s.scan(s.size, func(lsn LSN, payload []byte) error {
+			if lsn < from {
+				return nil
+			}
+			return fn(lsn, payload)
+		})
 		if err != nil {
-			return fmt.Errorf("%w: %s at offset %d", err, l.path, offset)
-		}
-		if LSN(n) != want {
-			return fmt.Errorf("%w: %s at offset %d: LSN is %d, want %d", errCorrupt, l.path, offset, n, want)
-		}
-		if err := fn(want, payload); err != nil {
 			return err
 		}
-		offset += headerSize + int64(len(payload))
 	}
+	return nil
 }
 
 // Close closes the log. Every acknowledged record is already durable. Close
@@ -230,9 +286,17 @@ func (l *Log) Close() error {
 		return ErrClosed
 	}
 	l.err = ErrClosed
-	err := l.file.Close()
-	if l.lock != nil { // Nil in tests that use a fake segment.
+	err := l.closeSegments()
+	if l.lock != nil { // Nil in tests that use a fake file system.
 		err = errors.Join(err, l.lock.Close())
 	}
 	return err
+}
+
+func (l *Log) closeSegments() error {
+	var errs []error
+	for _, s := range l.segments {
+		errs = append(errs, s.file.Close())
+	}
+	return errors.Join(errs...)
 }

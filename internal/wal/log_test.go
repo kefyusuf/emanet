@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,7 +16,7 @@ import (
 
 func mustOpen(t *testing.T, dir string) *Log {
 	t.Helper()
-	l, err := Open(dir)
+	l, err := Open(dir, Options{})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -99,8 +100,13 @@ func TestLogReplayStopsOnError(t *testing.T) {
 }
 
 func TestLogConcurrent(t *testing.T) {
+	t.Run("one segment", func(t *testing.T) { testLogConcurrent(t, DefaultSegmentSize) })
+	t.Run("many segments", func(t *testing.T) { testLogConcurrent(t, twoRecords) })
+}
+
+func testLogConcurrent(t *testing.T, segmentSize int64) {
 	const writers, perWriter = 8, 25
-	l := mustOpen(t, t.TempDir())
+	l := mustOpenSize(t, t.TempDir(), segmentSize)
 
 	acked := make([]map[LSN]string, writers)
 	var wg sync.WaitGroup
@@ -216,12 +222,12 @@ func TestOpenRefusesDamagedLog(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
-			path := filepath.Join(dir, segmentName)
+			path := filepath.Join(dir, segmentName(1))
 			if err := os.WriteFile(path, tt.data, 0o600); err != nil {
 				t.Fatal(err)
 			}
 
-			l, err := Open(dir)
+			l, err := Open(dir, Options{})
 			if err == nil {
 				l.Close()
 			}
@@ -245,9 +251,9 @@ func TestOpenPermissions(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "wal")
 	mustOpen(t, dir)
 	for path, want := range map[string]os.FileMode{
-		dir:                             0o700,
-		filepath.Join(dir, segmentName): 0o600,
-		filepath.Join(dir, lockName):    0o600,
+		dir:                                0o700,
+		filepath.Join(dir, segmentName(1)): 0o600,
+		filepath.Join(dir, lockName):       0o600,
 	} {
 		info, err := os.Stat(path)
 		if err != nil {
@@ -259,96 +265,180 @@ func TestOpenPermissions(t *testing.T) {
 	}
 }
 
-// fakeFile is an in-memory segment that can fail and that records calls.
+// fakeFS is an in-memory directory. It records calls and can make them fail.
+type fakeFS struct {
+	files map[string]*fakeFile
+	calls []string
+	fail  map[string]error // Keyed by the first word of the call.
+}
+
+func newFakeFS() *fakeFS { return &fakeFS{files: map[string]*fakeFile{}} }
+
+func (fs *fakeFS) call(name string) error {
+	fs.calls = append(fs.calls, name)
+	word, _, _ := strings.Cut(name, " ")
+	return fs.fail[word]
+}
+
+func (fs *fakeFS) list(string) ([]string, error) {
+	return slices.Collect(maps.Keys(fs.files)), nil // In random order.
+}
+
+func (fs *fakeFS) open(path string, flag int) (segmentFile, error) {
+	name := filepath.Base(path)
+	verb := "open"
+	if flag&os.O_CREATE != 0 {
+		verb = "create"
+		if flag&os.O_EXCL == 0 {
+			return nil, errors.New("segment created without O_EXCL")
+		}
+	}
+	if err := fs.call(verb + " " + strings.TrimLeft(strings.TrimSuffix(name, ".wal"), "0")); err != nil {
+		return nil, err
+	}
+	f, ok := fs.files[name]
+	switch {
+	case verb == "create" && ok:
+		return nil, os.ErrExist
+	case verb == "open" && !ok:
+		return nil, os.ErrNotExist
+	case !ok:
+		f = &fakeFile{fs: fs}
+		fs.files[name] = f
+	}
+	f.closed = false
+	return f, nil
+}
+
+func (fs *fakeFS) syncDir(dir string) error { return fs.call("syncdir " + dir) }
+
+// fakeFile is an in-memory segment in a fakeFS.
 type fakeFile struct {
-	data              []byte
-	calls             []string
-	writeErr, syncErr error
-	truncateErr       error
+	fs     *fakeFS
+	data   []byte
+	closed bool
+	reads  int
 }
 
 func (f *fakeFile) Truncate(size int64) error {
-	f.calls = append(f.calls, "truncate")
-	if f.truncateErr != nil {
-		return f.truncateErr
+	if err := f.fs.call("truncate"); err != nil {
+		return err
 	}
 	f.data = f.data[:size]
 	return nil
 }
 
 func (f *fakeFile) WriteAt(p []byte, off int64) (int, error) {
-	f.calls = append(f.calls, "write")
 	f.data = f.data[:off]
-	if f.writeErr != nil {
+	if err := f.fs.call("write"); err != nil {
 		n := len(p) / 2
 		f.data = append(f.data, p[:n]...)
-		return n, f.writeErr
+		return n, err
 	}
 	f.data = append(f.data, p...)
 	return len(p), nil
 }
 
 func (f *fakeFile) ReadAt(p []byte, off int64) (int, error) {
+	f.reads++
 	return bytes.NewReader(f.data).ReadAt(p, off)
 }
 
-func (f *fakeFile) Sync() error {
-	f.calls = append(f.calls, "sync")
-	return f.syncErr
+func (f *fakeFile) Sync() error { return f.fs.call("sync") }
+
+func (f *fakeFile) Close() error {
+	f.closed = true
+	return nil
 }
 
-func (f *fakeFile) Close() error { return nil }
-
-func TestAppendSyncsAfterEachWrite(t *testing.T) {
-	f := &fakeFile{}
-	l, err := newLog(f, "fake")
+// mustNewLog opens a log in fs. A segmentSize of 0 means the default.
+func mustNewLog(t *testing.T, fs *fakeFS, segmentSize int64) *Log {
+	t.Helper()
+	if segmentSize == 0 {
+		segmentSize = DefaultSegmentSize
+	}
+	l, err := newLog(fs, "fake", segmentSize)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return l
+}
+
+func TestAppendSyncsAfterEachWrite(t *testing.T) {
+	fs := newFakeFS()
+	l := mustNewLog(t, fs, 0)
 	mustAppendLog(t, l, "a", "b")
 	// The first sync covers records left unsynced by a previous process.
-	if want := []string{"sync", "write", "sync", "write", "sync"}; !slices.Equal(f.calls, want) {
-		t.Errorf("calls = %q, want %q", f.calls, want)
+	want := []string{"create 1", "sync", "syncdir fake", "syncdir .", "write", "sync", "write", "sync"}
+	if !slices.Equal(fs.calls, want) {
+		t.Errorf("calls = %q, want %q", fs.calls, want)
 	}
 }
 
-func TestOpenFailsWhenSyncFails(t *testing.T) {
+func TestOpenFailure(t *testing.T) {
 	errDisk := errors.New("disk error")
-	if _, err := newLog(&fakeFile{syncErr: errDisk}, "fake"); !errors.Is(err, errDisk) {
-		t.Errorf("err = %v, want %v", err, errDisk)
+	for _, call := range []string{"open", "sync", "syncdir"} {
+		t.Run(call, func(t *testing.T) {
+			fs := newFakeFS()
+			l := mustNewLog(t, fs, 1)
+			mustAppendLog(t, l, "a", "b")
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+			fs.fail = map[string]error{call: errDisk}
+			if _, err := newLog(fs, "fake", 1); !errors.Is(err, errDisk) {
+				t.Errorf("err = %v, want %v", err, errDisk)
+			}
+			for name, f := range fs.files {
+				if !f.closed {
+					t.Errorf("%s is still open", name)
+				}
+			}
+		})
 	}
 }
 
 func TestAppendFailureStopsLog(t *testing.T) {
 	errDisk := errors.New("disk error")
-	for name, fail := range map[string]func(*fakeFile){
-		"write": func(f *fakeFile) { f.writeErr = errDisk },
-		"sync":  func(f *fakeFile) { f.syncErr = errDisk },
+	for _, tt := range []struct {
+		call        string
+		segmentSize int64
+	}{
+		{"write", 0},
+		{"sync", 0},
+		// These need the second record to start a new segment.
+		{"create", 1},
+		{"syncdir", 1},
 	} {
-		t.Run(name, func(t *testing.T) {
-			f := &fakeFile{}
-			l, err := newLog(f, "fake")
-			if err != nil {
-				t.Fatal(err)
-			}
+		t.Run(tt.call, func(t *testing.T) {
+			fs := newFakeFS()
+			l := mustNewLog(t, fs, tt.segmentSize)
 			mustAppendLog(t, l, "acknowledged")
 
-			fail(f)
+			fs.fail = map[string]error{tt.call: errDisk}
 			if lsn, err := l.Append([]byte("lost")); !errors.Is(err, errDisk) || lsn != 0 {
 				t.Fatalf("Append = (%d, %v), want (0, %v)", lsn, err, errDisk)
 			}
 
-			// The disk works again, but the log must not touch the file.
-			f.writeErr, f.syncErr = nil, nil
-			calls := len(f.calls)
+			// The disk works again, but the log must not touch it.
+			fs.fail = nil
+			calls := len(fs.calls)
 			if _, err := l.Append([]byte("later")); !errors.Is(err, errDisk) {
 				t.Errorf("later Append: err = %v, want %v", err, errDisk)
 			}
-			if len(f.calls) != calls {
-				t.Errorf("log used the file after a failure: %q", f.calls[calls:])
+			if len(fs.calls) != calls {
+				t.Errorf("log used the disk after a failure: %q", fs.calls[calls:])
 			}
 			if got, want := replay(t, l, 1), []string{"1:acknowledged"}; !slices.Equal(got, want) {
 				t.Errorf("records = %q, want %q", got, want)
+			}
+
+			// What the failure left behind must not stop the next Open.
+			l.Close()
+			l = mustNewLog(t, fs, tt.segmentSize)
+			mustAppendLog(t, l, "after")
+			if got := replay(t, l, 1); got[0] != "1:acknowledged" || !strings.HasSuffix(got[len(got)-1], ":after") {
+				t.Errorf("records after reopening = %q", got)
 			}
 		})
 	}

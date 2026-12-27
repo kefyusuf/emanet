@@ -16,7 +16,7 @@ import (
 
 func mustOpen(t *testing.T, dir string) *Store {
 	t.Helper()
-	s, err := Open(dir)
+	s, err := Open(dir, wal.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestOpenRefusesInvalidRecord(t *testing.T) {
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
-			l, err := wal.Open(dir)
+			l, err := wal.Open(dir, wal.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -179,7 +179,7 @@ func TestOpenRefusesInvalidRecord(t *testing.T) {
 
 			// The second attempt shows that the first one released the directory.
 			for range 2 {
-				s, err := Open(dir)
+				s, err := Open(dir, wal.Options{})
 				if err == nil {
 					s.Close()
 					t.Fatal("Open succeeded, want an error")
