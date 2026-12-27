@@ -16,12 +16,12 @@ func checkRecovery(t *testing.T, tail []byte) {
 	t.Helper()
 	dir := t.TempDir()
 	first := rawRecord(1, []byte("first"))
-	path := filepath.Join(dir, segmentName)
+	path := filepath.Join(dir, segmentName(1))
 	if err := os.WriteFile(path, slices.Concat(first, tail), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	l, err := Open(dir)
+	l, err := Open(dir, Options{})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -100,24 +100,22 @@ func TestRecoveryScanDoesNotReadPayloads(t *testing.T) {
 }
 
 func TestRecoverySyncsCut(t *testing.T) {
-	f := &fakeFile{data: rawRecord(1, nil)[:5]}
-	if _, err := newLog(f, "fake"); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"truncate", "sync"}; !slices.Equal(f.calls, want) {
-		t.Errorf("calls = %q, want %q", f.calls, want)
+	fs := newFakeFS()
+	fs.files[segmentName(1)] = &fakeFile{fs: fs, data: rawRecord(1, nil)[:5]}
+	mustNewLog(t, fs, 0)
+	if want := []string{"open 1", "truncate", "sync"}; !slices.Equal(fs.calls[:3], want) {
+		t.Errorf("first calls = %q, want %q", fs.calls[:3], want)
 	}
 }
 
 func TestRecoveryFailure(t *testing.T) {
 	errDisk := errors.New("disk error")
-	for name, f := range map[string]*fakeFile{
-		"truncate": {truncateErr: errDisk},
-		"sync":     {syncErr: errDisk},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f.data = rawRecord(1, nil)[:5]
-			if _, err := newLog(f, "fake"); !errors.Is(err, errDisk) {
+	for _, call := range []string{"truncate", "sync"} {
+		t.Run(call, func(t *testing.T) {
+			fs := newFakeFS()
+			fs.files[segmentName(1)] = &fakeFile{fs: fs, data: rawRecord(1, nil)[:5]}
+			fs.fail = map[string]error{call: errDisk}
+			if _, err := newLog(fs, "fake", DefaultSegmentSize); !errors.Is(err, errDisk) {
 				t.Errorf("err = %v, want %v", err, errDisk)
 			}
 		})

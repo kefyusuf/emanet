@@ -12,7 +12,7 @@ import (
 func TestOpenLocksDirectory(t *testing.T) {
 	dir := t.TempDir()
 	first := mustOpen(t, dir)
-	if l, err := Open(dir); !errors.Is(err, ErrLocked) {
+	if l, err := Open(dir, Options{}); !errors.Is(err, ErrLocked) {
 		if err == nil {
 			l.Close()
 		}
@@ -29,11 +29,11 @@ func TestOpenLocksDirectory(t *testing.T) {
 
 func TestFailedOpenReleasesLock(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, segmentName)
+	path := filepath.Join(dir, segmentName(1))
 	if err := os.WriteFile(path, rawRecord(2, nil), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if l, err := Open(dir); err == nil {
+	if l, err := Open(dir, Options{}); err == nil {
 		l.Close()
 		t.Fatal("Open accepted a log that starts at LSN 2")
 	}
@@ -52,7 +52,7 @@ func TestLockHelperProcess(t *testing.T) {
 	if dir == "" {
 		t.Skip("only runs as a child process")
 	}
-	if _, err := Open(dir); err != nil {
+	if _, err := Open(dir, Options{}); err != nil {
 		os.Stdout.WriteString("error: " + err.Error() + "\n")
 		os.Exit(1)
 	}
@@ -77,7 +77,7 @@ func TestLockAcrossProcesses(t *testing.T) {
 	}
 	line, readErr := bufio.NewReader(stdout).ReadString('\n')
 
-	l, openErr := Open(dir)
+	l, openErr := Open(dir, Options{})
 	if openErr == nil {
 		l.Close()
 	}

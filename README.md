@@ -4,8 +4,8 @@ A durable job queue platform in Go, built from scratch to learn how its parts
 work. *Emanet* is Turkish for something entrusted to your care: a job the
 system has accepted must not be lost.
 
-> **Status:** phase 1 in progress. The key-value store works; log rotation and
-> snapshots are missing, so its log only grows.
+> **Status:** phase 1 in progress. The key-value store works; snapshots
+> are missing, so its log only grows.
 > This is a learning project, not intended for production use.
 
 ## Planned architecture

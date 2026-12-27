@@ -16,6 +16,7 @@ import (
 
 	"github.com/kefyusuf/emanet/internal/kv"
 	"github.com/kefyusuf/emanet/internal/kvserver"
+	"github.com/kefyusuf/emanet/internal/wal"
 )
 
 const (
@@ -45,6 +46,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	addr := flags.String("addr", defaultAddr, "address to listen on")
 	dir := flags.String("data", "data", "data directory; its parent must exist")
 	maxConns := flags.Int("max-conns", 128, "largest number of open connections")
+	segmentSize := flags.Int64("segment-size", wal.DefaultSegmentSize, "largest size of a log segment in bytes")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -54,10 +56,13 @@ func run(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	if *maxConns < 1 {
 		return errors.New("-max-conns must be at least 1")
 	}
+	if *segmentSize < 1 {
+		return errors.New("-segment-size must be at least 1")
+	}
 	logger := slog.New(slog.NewJSONHandler(stderr, nil))
 
 	logger.Info("opening store", "dir", *dir)
-	store, err := kv.Open(*dir)
+	store, err := kv.Open(*dir, wal.Options{SegmentSize: *segmentSize})
 	if err != nil {
 		return err
 	}

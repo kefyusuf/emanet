@@ -46,7 +46,8 @@ type process struct {
 func launch(t *testing.T, dir string) *process {
 	t.Helper()
 	p := &process{
-		cmd:    exec.Command(os.Args[0], "-addr", "127.0.0.1:0", "-data", dir),
+		cmd: exec.Command(os.Args[0], "-addr", "127.0.0.1:0", "-data", dir,
+			"-segment-size", strconv.Itoa(segmentSize)),
 		logged: make(chan struct{}),
 	}
 	p.cmd.Env = append(os.Environ(), runMainEnv+"=1")
@@ -157,6 +158,9 @@ const (
 
 	// A large write is more likely to be interrupted halfway.
 	largeValue = 256 << 10
+
+	// Small segments make the program start new ones often.
+	segmentSize = 1 << 10
 )
 
 func newClient(id int) *client {
@@ -297,7 +301,7 @@ func TestKill(t *testing.T) {
 		numClients   = 8
 		maxLoadTime  = 50 * time.Millisecond
 	)
-	var acks, unanswered, applied, opening, removed int
+	var acks, unanswered, applied, opening, removed, segments int
 	var clients []*client
 	var dir string
 	var openTime time.Duration
@@ -359,19 +363,27 @@ func TestKill(t *testing.T) {
 			p := startProcess(t, dir)
 			check(p)
 			p.kill(t)
+			files, err := filepath.Glob(filepath.Join(dir, "*.wal"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			segments += len(files) - 1 // The first one is always there.
 		}
 		if t.Failed() {
 			t.Fatalf("stopped in round %d", round+1)
 		}
 	}
 
-	t.Logf("%d rounds: %d acknowledged changes; %d sent without a reply; %d took effect without a reply; %d kills while opening the store; %d incomplete records removed",
-		rounds, acks, unanswered, applied, opening, removed)
+	t.Logf("%d rounds: %d acknowledged changes; %d sent without a reply; %d took effect without a reply; %d kills while opening the store; %d incomplete records removed; %d segments added",
+		rounds, acks, unanswered, applied, opening, removed, segments)
 	if acks == 0 || unanswered == 0 {
 		t.Error("no kill arrived while changes were running")
 	}
 	// A short run is too small to rely on these.
 	if !testing.Short() && (applied == 0 || opening == 0) {
 		t.Error("no kill arrived between a write and its reply, or while the store was opening")
+	}
+	if !testing.Short() && segments == 0 {
+		t.Error("the log was never split into segments")
 	}
 }
