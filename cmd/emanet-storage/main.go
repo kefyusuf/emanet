@@ -56,6 +56,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	}
 	logger := slog.New(slog.NewJSONHandler(stderr, nil))
 
+	logger.Info("opening store", "dir", *dir)
 	store, err := kv.Open(*dir)
 	if err != nil {
 		return err
