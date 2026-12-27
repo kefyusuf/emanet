@@ -38,7 +38,7 @@ var (
 // appendLog is the part of *wal.Log that a Store writes to. Tests replace it to
 // inject errors.
 type appendLog interface {
-	Append(payload []byte) (wal.LSN, error)
+	AppendBatch(payloads [][]byte) (first wal.LSN, err error)
 	Sync() error
 	TruncateBefore(lsn wal.LSN) error
 	Close() error
@@ -73,6 +73,12 @@ type Store struct {
 	dir           string
 	snapshotAfter int64
 	logger        *slog.Logger
+
+	// Changes that arrive during a commit wait in queue. The next commit takes
+	// them all, so they share one sync.
+	queueMu    sync.Mutex
+	queue      []*pendingChange
+	committing bool // Whether a caller is committing or has been told to.
 
 	// writeMu is held from the append until the map is updated, so the map
 	// changes in log order. A restart then rebuilds the same contents.
@@ -195,12 +201,8 @@ func (s *Store) Set(key, value string) error {
 	if len(value) > MaxValueSize {
 		return ErrValueTooLarge
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if s.err != nil {
-		return s.err
-	}
-	return s.write(op{kind: opSet, key: key, value: value})
+	_, err := s.change(op{kind: opSet, key: key, value: value})
+	return err
 }
 
 // Delete removes key and reports whether it existed. Durability and errors
@@ -209,44 +211,125 @@ func (s *Store) Delete(key string) (bool, error) {
 	if len(key) > MaxKeySize {
 		return false, ErrKeyTooLarge
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	// Check this before looking for the key. A failed Set may have reached the
-	// disk, so a key that looks missing could come back after a restart.
-	if s.err != nil {
-		return false, s.err
-	}
-	if _, ok := s.Get(key); !ok {
-		return false, nil
-	}
-	if err := s.write(op{kind: opDelete, key: key}); err != nil {
-		return false, err
-	}
-	return true, nil
+	return s.change(op{kind: opDelete, key: key})
 }
 
-// write appends o to the log and then applies it. It starts a snapshot if the
-// log has grown enough. The caller must hold writeMu and have checked s.err.
-func (s *Store) write(o op) error {
-	payload := encodeOp(o)
-	lsn, err := s.log.Append(payload)
+// pendingChange is a call of Set or Delete that waits for its commit.
+type pendingChange struct {
+	op op
+
+	// wake is signaled when the change is done, or when its caller must commit
+	// the queue.
+	wake    chan struct{}
+	done    bool
+	existed bool // Whether the key existed before the change.
+	err     error
+}
+
+// change commits o, together with other changes that are waiting, and reports
+// whether the key existed before.
+func (s *Store) change(o op) (existed bool, err error) {
+	c := &pendingChange{op: o, wake: make(chan struct{}, 1)}
+	s.queueMu.Lock()
+	s.queue = append(s.queue, c)
+	wait := s.committing
+	s.committing = true
+	s.queueMu.Unlock()
+
+	if wait {
+		<-c.wake
+	}
+	if !c.done {
+		s.commitQueue()
+	}
+	return c.existed, c.err
+}
+
+// commitQueue commits all waiting changes. The first one is that of the caller.
+func (s *Store) commitQueue() {
+	s.queueMu.Lock()
+	batch := s.queue
+	s.queue = nil
+	s.queueMu.Unlock()
+
+	s.commit(batch)
+
+	// Let one of the callers that arrived in the meantime go on, so that no
+	// caller has to commit for others forever.
+	s.queueMu.Lock()
+	if len(s.queue) > 0 {
+		s.queue[0].wake <- struct{}{}
+	} else {
+		s.committing = false
+	}
+	s.queueMu.Unlock()
+
+	for _, c := range batch[1:] {
+		c.done = true
+		c.wake <- struct{}{}
+	}
+}
+
+// commit appends the changes to the log and then applies them. It sets existed
+// and err of each one. It starts a snapshot if the log has grown enough.
+func (s *Store) commit(batch []*pendingChange) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	fail := func() {
+		for _, c := range batch {
+			c.existed, c.err = false, s.err
+		}
+	}
+	// Check this before looking for keys. A failed Set may have reached the
+	// disk, so a key that looks missing could come back after a restart.
+	if s.err != nil {
+		fail()
+		return
+	}
+
+	var ops []op
+	var payloads [][]byte
+	var size int64
+	exists := make(map[string]bool) // After the earlier changes in the batch.
+	for _, c := range batch {
+		var ok bool
+		if c.existed, ok = exists[c.op.key]; !ok {
+			_, c.existed = s.Get(c.op.key)
+		}
+		if c.op.kind == opDelete && !c.existed {
+			continue
+		}
+		exists[c.op.key] = c.op.kind == opSet
+		payload := encodeOp(c.op)
+		ops = append(ops, c.op)
+		payloads = append(payloads, payload)
+		size += wal.RecordSize(payload)
+	}
+	if len(ops) == 0 {
+		return
+	}
+
+	first, err := s.log.AppendBatch(payloads)
 	if err != nil {
 		s.err = fmt.Errorf("kv: append to log: %w", err)
-		return s.err
+		// This includes deletes of missing keys, because the key may be missing
+		// only due to an earlier change in the batch.
+		fail()
+		return
 	}
-	s.apply(o)
+	s.apply(ops...)
 
-	s.grown += wal.RecordSize(payload)
+	s.grown += size
 	if !s.snapshotting && s.grown >= max(s.snapshotAfter, s.snapshotSize) {
 		// The map now holds exactly the changes up to lsn, and writeMu keeps it
 		// that way during the copy. The copy shares the strings, which never
 		// change.
+		lsn := first + wal.LSN(len(ops)) - 1
 		data := maps.Clone(s.data)
 		s.grown = 0
 		s.snapshotting = true
 		s.snapshots.Go(func() { s.takeSnapshot(lsn, data) })
 	}
-	return nil
 }
 
 // takeSnapshot writes data as the snapshot at lsn and deletes what it replaces.
@@ -286,17 +369,20 @@ func (s *Store) takeSnapshot(lsn wal.LSN, data map[string]string) {
 	s.writeMu.Unlock()
 }
 
-func (s *Store) apply(o op) {
+func (s *Store) apply(ops ...op) {
 	s.dataMu.Lock()
 	defer s.dataMu.Unlock()
-	if o.kind == opDelete {
-		delete(s.data, o.key)
-		return
+	for _, o := range ops {
+		if o.kind == opDelete {
+			delete(s.data, o.key)
+		} else {
+			s.data[o.key] = o.value
+		}
 	}
-	s.data[o.key] = o.value
 }
 
-// Close closes the store after a running write finishes. It stops a running
+// Close closes the store after a running commit finishes. Changes that are still
+// waiting return ErrClosed. Close stops a running
 // snapshot and waits for it, and makes every acknowledged change durable. A
 // second call waits for the first one and returns ErrClosed.
 func (s *Store) Close() error {

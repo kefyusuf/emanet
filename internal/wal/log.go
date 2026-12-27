@@ -75,8 +75,8 @@ type Log struct {
 	buf      []byte // Reused to encode records.
 	err      error  // Set once the log can no longer accept records.
 
-	// These stay zero if syncInterval is 0.
-	unsynced      uint32 // Acknowledged records that are not durable yet.
+	// Between calls, these are zero if syncInterval is 0.
+	unsynced      uint32 // Records that are not durable yet.
 	unsyncedBytes int64
 	syncTimer     *time.Timer // Set while a background sync is due.
 
@@ -269,61 +269,90 @@ func (l *Log) RemovedBytes() int64 { return l.removed }
 // needed, or nil.
 func (l *Log) CleanupError() error { return l.cleanupErr }
 
-// Append adds a record and returns its LSN. The record is durable once Append
-// returns without an error, or later if Options.SyncInterval is set.
+// Append adds a record and returns its LSN. It works like AppendBatch with one
+// payload.
+func (l *Log) Append(payload []byte) (LSN, error) {
+	return l.AppendBatch([][]byte{payload})
+}
+
+// AppendBatch adds one record for each payload and returns the LSN of the first
+// one. The others follow without gaps. The records are durable once AppendBatch
+// returns without an error, or later if Options.SyncInterval is set. They share
+// one sync if they are within the limits for unsynced records and fit in the
+// segment.
 //
 // If a write or sync fails, the state of the file is unknown, so this and
-// every later Append returns an error. The same happens if a new segment cannot
-// be created. A failed record may still be present after the log is reopened.
-func (l *Log) Append(payload []byte) (LSN, error) {
+// every later call returns an error. The same happens if a new segment cannot
+// be created. Any of the failed records may still be present after the log is
+// reopened.
+func (l *Log) AppendBatch(payloads [][]byte) (first LSN, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.err != nil {
 		return 0, l.err
 	}
-
-	if len(payload) > maxPayloadSize {
-		return 0, errTooLarge
+	for _, p := range payloads {
+		if len(p) > maxPayloadSize {
+			return 0, errTooLarge
+		}
 	}
 
+	first = l.next
+	segments, size := len(l.segments), l.last().size
+	for _, p := range payloads {
+		if err = l.write(p); err != nil {
+			break
+		}
+	}
+	if err == nil && l.syncInterval == 0 {
+		err = l.sync()
+	}
+	if err != nil {
+		l.err = err
+		// Replay must not return records that were not acknowledged, and Close
+		// must not report them as lost.
+		for _, s := range l.segments[segments:] {
+			s.file.Close()
+		}
+		l.segments = l.segments[:segments]
+		l.last().size = size
+		l.unsynced -= min(l.unsynced, uint32(l.next-first))
+		return 0, err
+	}
+	if l.unsynced > 0 && l.syncTimer == nil {
+		l.syncTimer = time.AfterFunc(l.syncInterval, l.syncInBackground)
+	}
+	return first, nil
+}
+
+// write adds a record without syncing it.
+func (l *Log) write(payload []byte) error {
 	size := RecordSize(payload)
 	if s := l.last(); s.size > 0 && s.size+size > l.segmentSize {
 		if err := l.startSegment(); err != nil {
-			l.err = err
-			return 0, l.err
+			return err
 		}
 	} else if l.unsynced > maxUnsynced || l.unsyncedBytes+size > maxRecordSize {
 		// Recovery depends on these limits.
 		if err := l.sync(); err != nil {
-			return 0, err
+			return err
 		}
 	}
-	lsn := l.next
-	record, err := appendRecord(l.buf[:0], uint64(lsn), l.unsynced, payload)
+	record, err := appendRecord(l.buf[:0], uint64(l.next), l.unsynced, payload)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	l.buf = record
 
 	s := l.last()
 	if _, err := s.file.WriteAt(record, s.size); err != nil {
-		l.err = fmt.Errorf("wal: write segment: %w", err)
-		return 0, l.err
-	}
-	if l.syncInterval == 0 {
-		if err := l.syncFile(); err != nil {
-			return 0, err
-		}
-	} else {
-		l.unsynced++
-		l.unsyncedBytes += size
-		if l.syncTimer == nil {
-			l.syncTimer = time.AfterFunc(l.syncInterval, l.syncInBackground)
-		}
+		return fmt.Errorf("wal: write segment: %w", err)
 	}
 	s.size += size
 	l.next++
-	return lsn, nil
+	l.unsynced++
+	l.unsyncedBytes += size
+	return nil
 }
 
 // Sync makes all acknowledged records durable. It does nothing if they already
@@ -346,26 +375,19 @@ func (l *Log) syncInBackground() {
 	}
 }
 
-// sync makes all records durable. The caller must hold mu.
+// sync makes all records durable. After an error, the log accepts no more
+// records. Do not retry a failed sync: the kernel may have dropped the
+// unwritten data, and a second sync could then succeed without storing it. The
+// caller must hold mu.
 func (l *Log) sync() error {
 	if l.unsynced == 0 {
 		return nil
 	}
-	if err := l.syncFile(); err != nil {
-		return err
-	}
-	l.unsynced, l.unsyncedBytes = 0, 0
-	return nil
-}
-
-// syncFile syncs the last segment. After an error, the log accepts no more
-// records. Do not retry a failed sync: the kernel may have dropped the
-// unwritten data, and a second sync could then succeed without storing it.
-func (l *Log) syncFile() error {
 	if err := l.last().file.Sync(); err != nil {
 		l.err = fmt.Errorf("wal: sync segment: %w", err)
 		return l.err
 	}
+	l.unsynced, l.unsyncedBytes = 0, 0
 	return nil
 }
 
