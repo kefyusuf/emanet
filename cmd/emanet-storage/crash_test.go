@@ -166,6 +166,9 @@ const (
 	// The first snapshot starts after a few changes, and later ones whenever
 	// the changes are as large as the last snapshot.
 	snapshotAfter = 128
+
+	// Segments are named after their first LSN.
+	firstSegment = "00000000000000000001.wal"
 )
 
 func newClient(id int) *client {
@@ -297,6 +300,18 @@ func list(t *testing.T, dir, pattern string) []string {
 	return paths
 }
 
+// waitForSnapshot waits until the store has a snapshot and has deleted its first
+// segment. If that takes too long, it returns, and the checks at the end of the
+// test fail.
+func waitForSnapshot(t *testing.T, dir string) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if len(list(t, dir, "*.snapshot")) > 0 && len(list(t, dir, firstSegment)) == 0 {
+			return
+		}
+	}
+}
+
 // TestKill kills the program at random moments under load and checks that no
 // acknowledged change is lost.
 //
@@ -311,7 +326,7 @@ func TestKill(t *testing.T) {
 	// Tiny segments would sync nearly every change, because the log is synced
 	// before each new one.
 	t.Run("sync interval", func(t *testing.T) {
-		testKill(t, false, "-sync-interval", "20ms", "-segment-size", "16384", "-snapshot-after", "16384")
+		testKill(t, false, "-sync-interval", "20ms", "-segment-size", "1024", "-snapshot-after", "1024")
 	})
 }
 
@@ -375,6 +390,10 @@ func testKill(t *testing.T, syncAll bool, args ...string) {
 				}
 			})
 		}
+		if round%roundsPerLog == 1 {
+			// On a slow disk, the random times alone can be too short for this.
+			waitForSnapshot(t, dir)
+		}
 		time.Sleep(rand.N(maxLoadTime))
 		killed.Store(true)
 		p.kill(t)
@@ -394,13 +413,11 @@ func testKill(t *testing.T, syncAll bool, args ...string) {
 			p := startProcess(t, dir, args...)
 			check(p)
 			p.kill(t)
-			// Segments are named after their first LSN.
 			segments := list(t, dir, "*.wal")
-			const first = "00000000000000000001.wal"
-			if filepath.Base(segments[len(segments)-1]) != first {
+			if filepath.Base(segments[len(segments)-1]) != firstSegment {
 				split++
 			}
-			if filepath.Base(segments[0]) != first {
+			if filepath.Base(segments[0]) != firstSegment {
 				truncated++
 			}
 			if len(list(t, dir, "*.snapshot")) > 0 {
