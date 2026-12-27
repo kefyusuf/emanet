@@ -230,6 +230,8 @@ func (l *fakeLog) Append([]byte) (wal.LSN, error) {
 	return wal.LSN(l.appends), nil
 }
 
+func (l *fakeLog) Sync() error { return nil }
+
 func (l *fakeLog) TruncateBefore(wal.LSN) error { return nil }
 
 func (l *fakeLog) Close() error { return nil }

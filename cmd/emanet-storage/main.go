@@ -48,6 +48,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	maxConns := flags.Int("max-conns", 128, "largest number of open connections")
 	segmentSize := flags.Int64("segment-size", wal.DefaultSegmentSize, "largest size of a log segment in bytes")
 	snapshotAfter := flags.Int64("snapshot-after", kv.DefaultSnapshotAfter, "write a snapshot after this many bytes of changes")
+	syncInterval := flags.Duration("sync-interval", 0, "how long an acknowledged change can stay unsynced and be lost on a power loss; 0 syncs every change first")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -63,11 +64,15 @@ func run(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	if *snapshotAfter < 1 {
 		return errors.New("-snapshot-after must be at least 1")
 	}
+	if *syncInterval < 0 {
+		return errors.New("-sync-interval must not be negative")
+	}
 	logger := slog.New(slog.NewJSONHandler(stderr, nil))
 
 	logger.Info("opening store", "dir", *dir)
 	store, err := kv.Open(*dir, kv.Options{
 		SegmentSize:   *segmentSize,
+		SyncInterval:  *syncInterval,
 		SnapshotAfter: *snapshotAfter,
 		Logger:        logger,
 	})
@@ -76,7 +81,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	}
 	defer func() { err = errors.Join(err, store.Close()) }()
 	if n := store.RemovedBytes(); n > 0 {
-		logger.Warn("removed an incomplete record from the end of the log", "bytes", n)
+		logger.Warn("removed incomplete records from the end of the log", "bytes", n)
 	}
 
 	ln, err := net.Listen("tcp", *addr)

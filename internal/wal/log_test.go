@@ -268,6 +268,7 @@ func TestOpenPermissions(t *testing.T) {
 // fakeFS is an in-memory directory. It records calls and can make them fail.
 type fakeFS struct {
 	files map[string]*fakeFile
+	mu    sync.Mutex // Guards calls and fail when a log syncs in the background.
 	calls []string
 	fail  map[string]error // Keyed by the first word of the call.
 }
@@ -275,6 +276,8 @@ type fakeFS struct {
 func newFakeFS() *fakeFS { return &fakeFS{files: map[string]*fakeFile{}} }
 
 func (fs *fakeFS) call(name string) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
 	fs.calls = append(fs.calls, name)
 	word, _, _ := strings.Cut(name, " ")
 	return fs.fail[word]

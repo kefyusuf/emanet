@@ -5,7 +5,7 @@ work. *Emanet* is Turkish for something entrusted to your care: a job the
 system has accepted must not be lost.
 
 > **Status:** phase 1 in progress. The key-value store works;
-> benchmarks and group commit are missing.
+> group commit is missing.
 > This is a learning project, not intended for production use.
 
 ## Planned architecture
@@ -29,7 +29,10 @@ redis-cli -p 7379 SET greeting hello
 ```
 
 It supports `PING`, `GET`, `SET key value`, and `DEL key`, without options.
-`SET` and `DEL` reply after the change has been synced to disk.
+`SET` and `DEL` reply after the change has been synced to disk. With
+`-sync-interval 1s`, they reply earlier and the log is synced within a second,
+so a power loss can remove recent changes. See the
+[benchmarks](docs/benchmarks.md).
 
 All data must fit in memory. From time to time the store writes a snapshot of it
 and deletes the part of the log that the snapshot covers.

@@ -70,7 +70,7 @@ type testServer struct {
 	served chan error
 }
 
-func start(t *testing.T, store Store, cfg Config) *testServer {
+func start(t testing.TB, store Store, cfg Config) *testServer {
 	t.Helper()
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
@@ -91,7 +91,7 @@ func start(t *testing.T, store Store, cfg Config) *testServer {
 	return s
 }
 
-func (s *testServer) dial(t *testing.T) net.Conn {
+func (s *testServer) dial(t testing.TB) net.Conn {
 	t.Helper()
 	c, err := net.Dial("tcp", s.addr)
 	if err != nil {

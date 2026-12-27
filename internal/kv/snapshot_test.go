@@ -298,6 +298,10 @@ type stepLog struct {
 	fs *stepFS
 }
 
+func (l *stepLog) Sync() error {
+	return errors.Join(l.fs.step("sync log"), l.appendLog.Sync())
+}
+
 func (l *stepLog) TruncateBefore(lsn wal.LSN) error {
 	if err := l.fs.step("truncate"); err != nil {
 		return err
@@ -309,7 +313,7 @@ func (l *stepLog) TruncateBefore(lsn wal.LSN) error {
 // and checks that the store still has all changes, before and after a restart.
 func TestSnapshotStoppedAtEachStep(t *testing.T) {
 	// The first removal is for a leftover temporary file.
-	steps := []string{"create", "write", "write", "sync", "close", "rename", "syncdir", "truncate", "remove", "remove"}
+	steps := []string{"sync log", "create", "write", "write", "sync", "close", "rename", "syncdir", "truncate", "remove", "remove"}
 	for failAt := range len(steps) + 1 {
 		name := "none"
 		if failAt > 0 {
@@ -390,6 +394,22 @@ func TestSnapshotFailureIsLoggedAndRetried(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "secret") {
 		t.Errorf("the log contains client data: %q", logs.String())
+	}
+}
+
+type failSyncLog struct{ appendLog }
+
+func (failSyncLog) Sync() error { return errStopped }
+
+// If the log is not durable, a snapshot could be ahead of it after a power loss.
+func TestNoSnapshotIfLogSyncFails(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpenOptions(t, dir, small)
+	s.log = failSyncLog{s.log}
+	mustSet(t, s, "k", "v")
+	s.snapshots.Wait()
+	if lsns, err := listSnapshots(dir); err != nil || len(lsns) != 0 {
+		t.Errorf("snapshots = %v, %v, want none", lsns, err)
 	}
 }
 

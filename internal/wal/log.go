@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 )
 
 // LSN is a log sequence number. The first record has LSN 1, and each later
@@ -39,6 +40,12 @@ type Options struct {
 	// is larger gets its own segment. 0 means DefaultSegmentSize.
 	SegmentSize int64
 
+	// SyncInterval is how long an acknowledged record can stay unsynced. Until
+	// it is synced, a power loss can remove it. If the system keeps running, it
+	// survives the end of the process. 0 means that Append syncs each record
+	// before it returns.
+	SyncInterval time.Duration
+
 	// Start returns the LSN of the first record that is still needed. Open calls
 	// it after it has locked the directory. Segments that only hold older
 	// records are not verified, and Open deletes them. If that fails, Open still
@@ -51,12 +58,14 @@ type Options struct {
 // are safe for concurrent use.
 //
 // A segment is complete and durable before the next one is created. Only the
-// last one can therefore end in an incomplete record.
+// last one can therefore end in incomplete records.
 type Log struct {
 	fs          fileSystem
 	dir         string
 	segmentSize int64
 	lock        io.Closer // Keeps other logs out of the directory.
+
+	syncInterval time.Duration // Set before the first Append.
 
 	mu sync.Mutex
 	// segments is never empty, and each one continues the one before it. All
@@ -65,6 +74,12 @@ type Log struct {
 	next     LSN    // LSN of the next record.
 	buf      []byte // Reused to encode records.
 	err      error  // Set once the log can no longer accept records.
+
+	// These stay zero if syncInterval is 0.
+	unsynced      uint32 // Acknowledged records that are not durable yet.
+	unsyncedBytes int64
+	syncTimer     *time.Timer // Set while a background sync is due.
+	backgroundErr error       // Of a failed background sync.
 
 	// These are set only by Open.
 	removed    int64 // Bytes removed by recovery.
@@ -75,14 +90,18 @@ type Log struct {
 // needed, but the parent of dir must exist. Only one Log can use dir at a time;
 // Open returns ErrLocked if it is in use.
 //
-// A crash can leave an incomplete record at the end of the log. Open removes it
-// and RemovedBytes reports its size. For any other damage, or if a segment is
+// A crash can leave incomplete records at the end of the log. Open removes them
+// and RemovedBytes reports their size. With SyncInterval, these can be
+// acknowledged records. For any other damage, or if a segment is
 // missing before the last one, Open returns an error and does not change the
 // segments. It detects that the last segment is missing only if the log then
 // ends before opts.Start.
 func Open(dir string, opts Options) (_ *Log, err error) {
 	if opts.SegmentSize < 0 {
 		return nil, errors.New("wal: segment size is negative")
+	}
+	if opts.SyncInterval < 0 {
+		return nil, errors.New("wal: sync interval is negative")
 	}
 	if opts.SegmentSize == 0 {
 		opts.SegmentSize = DefaultSegmentSize
@@ -116,6 +135,7 @@ func Open(dir string, opts Options) (_ *Log, err error) {
 		return nil, err
 	}
 	l.lock = lock
+	l.syncInterval = opts.SyncInterval
 	return l, nil
 }
 
@@ -242,7 +262,7 @@ func (l *Log) addSegment(flag int) error {
 // last returns the segment that Append writes to.
 func (l *Log) last() *segment { return &l.segments[len(l.segments)-1] }
 
-// RemovedBytes returns the size of the incomplete record that Open removed, or
+// RemovedBytes returns the size of the incomplete records that Open removed, or
 // 0 if the log was intact.
 func (l *Log) RemovedBytes() int64 { return l.removed }
 
@@ -251,7 +271,7 @@ func (l *Log) RemovedBytes() int64 { return l.removed }
 func (l *Log) CleanupError() error { return l.cleanupErr }
 
 // Append adds a record and returns its LSN. The record is durable once Append
-// returns without an error.
+// returns without an error, or later if Options.SyncInterval is set.
 //
 // If a write or sync fails, the state of the file is unknown, so this and
 // every later Append returns an error. The same happens if a new segment cannot
@@ -263,39 +283,99 @@ func (l *Log) Append(payload []byte) (LSN, error) {
 		return 0, l.err
 	}
 
+	if len(payload) > maxPayloadSize {
+		return 0, errTooLarge
+	}
+
+	size := RecordSize(payload)
+	if s := l.last(); s.size > 0 && s.size+size > l.segmentSize {
+		if err := l.startSegment(); err != nil {
+			l.err = err
+			return 0, l.err
+		}
+	} else if l.unsynced > maxUnsynced || l.unsyncedBytes+size > maxRecordSize {
+		// Recovery depends on these limits.
+		if err := l.sync(); err != nil {
+			return 0, err
+		}
+	}
 	lsn := l.next
-	record, err := appendRecord(l.buf[:0], uint64(lsn), payload)
+	record, err := appendRecord(l.buf[:0], uint64(lsn), l.unsynced, payload)
 	if err != nil {
 		return 0, err
 	}
 	l.buf = record
 
-	if size := l.last().size; size > 0 && size+int64(len(record)) > l.segmentSize {
-		if err := l.startSegment(); err != nil {
-			l.err = err
-			return 0, l.err
-		}
-	}
 	s := l.last()
 	if _, err := s.file.WriteAt(record, s.size); err != nil {
 		l.err = fmt.Errorf("wal: write segment: %w", err)
 		return 0, l.err
 	}
-	// Do not retry a failed sync. The kernel may have dropped the unwritten
-	// data, and a second sync could then succeed without storing it.
-	if err := s.file.Sync(); err != nil {
-		l.err = fmt.Errorf("wal: sync segment: %w", err)
-		return 0, l.err
+	if l.syncInterval == 0 {
+		if err := l.syncFile(); err != nil {
+			return 0, err
+		}
+	} else {
+		l.unsynced++
+		l.unsyncedBytes += size
+		if l.syncTimer == nil {
+			l.syncTimer = time.AfterFunc(l.syncInterval, l.syncInBackground)
+		}
 	}
-
-	s.size += int64(len(record))
+	s.size += size
 	l.next++
 	return lsn, nil
 }
 
-// startSegment creates the next segment. Every record in the current one is
-// already durable.
+// Sync makes all acknowledged records durable. It does nothing if they already
+// are.
+func (l *Log) Sync() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.err != nil {
+		return l.err
+	}
+	return l.sync()
+}
+
+func (l *Log) syncInBackground() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.syncTimer = nil
+	if l.err == nil {
+		l.backgroundErr = l.sync()
+	}
+}
+
+// sync makes all records durable. The caller must hold mu.
+func (l *Log) sync() error {
+	if l.unsynced == 0 {
+		return nil
+	}
+	if err := l.syncFile(); err != nil {
+		return err
+	}
+	l.unsynced, l.unsyncedBytes = 0, 0
+	return nil
+}
+
+// syncFile syncs the last segment. After an error, the log accepts no more
+// records. Do not retry a failed sync: the kernel may have dropped the
+// unwritten data, and a second sync could then succeed without storing it.
+func (l *Log) syncFile() error {
+	if err := l.last().file.Sync(); err != nil {
+		l.err = fmt.Errorf("wal: sync segment: %w", err)
+		return l.err
+	}
+	return nil
+}
+
+// startSegment creates the next segment.
 func (l *Log) startSegment() error {
+	// Recovery accepts incomplete records only in the last segment.
+	if err := l.sync(); err != nil {
+		return err
+	}
 	if err := l.addSegment(os.O_RDWR | os.O_CREATE | os.O_EXCL); err != nil {
 		return err
 	}
@@ -386,16 +466,24 @@ func (l *Log) TruncateBefore(lsn LSN) error {
 	return errors.Join(errs...)
 }
 
-// Close closes the log. Every acknowledged record is already durable. Close
-// does not wait for a running Replay.
+// Close makes all acknowledged records durable and closes the log. It returns an
+// error if that fails, or if an earlier background sync failed. Close does not
+// wait for a running Replay.
 func (l *Log) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if errors.Is(l.err, ErrClosed) {
 		return ErrClosed
 	}
+	err := l.backgroundErr
+	if l.err == nil {
+		err = l.sync()
+	}
 	l.err = ErrClosed
-	err := l.closeSegments()
+	if l.syncTimer != nil {
+		l.syncTimer.Stop()
+	}
+	err = errors.Join(err, l.closeSegments())
 	if l.lock != nil { // Nil in tests that use a fake file system.
 		err = errors.Join(err, l.lock.Close())
 	}

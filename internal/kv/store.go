@@ -39,6 +39,7 @@ var (
 // inject errors.
 type appendLog interface {
 	Append(payload []byte) (wal.LSN, error)
+	Sync() error
 	TruncateBefore(lsn wal.LSN) error
 	Close() error
 }
@@ -47,6 +48,10 @@ type appendLog interface {
 type Options struct {
 	// SegmentSize is the largest size of a log segment. See wal.Options.
 	SegmentSize int64
+
+	// SyncInterval is how long an acknowledged change can stay unsynced. 0 means
+	// that every change is durable before it is acknowledged. See wal.Options.
+	SyncInterval time.Duration
 
 	// SnapshotAfter is how many bytes of changes the log must take before the
 	// store writes a new snapshot. If the last snapshot is larger than this, its
@@ -104,7 +109,8 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 	var snap snapshot
 	log, err := wal.Open(dir, wal.Options{
-		SegmentSize: opts.SegmentSize,
+		SegmentSize:  opts.SegmentSize,
+		SyncInterval: opts.SyncInterval,
 		// This runs under the lock on dir, so no other store can replace the
 		// snapshot in the meantime.
 		Start: func() (_ wal.LSN, err error) {
@@ -164,12 +170,12 @@ func newStore(log appendLog, dir string, opts Options) *Store {
 	return s
 }
 
-// RemovedBytes returns the size of the incomplete record that Open removed from
+// RemovedBytes returns the size of the incomplete records that Open removed from
 // the log, or 0 if the log was intact.
 func (s *Store) RemovedBytes() int64 { return s.removed }
 
-// Get returns the value of key and whether key exists. It returns only durable
-// values. It still works after a failed write or Close.
+// Get returns the value of key and whether key exists. It returns only
+// acknowledged values. It still works after a failed write or Close.
 func (s *Store) Get(key string) (string, bool) {
 	s.dataMu.RLock()
 	defer s.dataMu.RUnlock()
@@ -178,7 +184,7 @@ func (s *Store) Get(key string) (string, bool) {
 }
 
 // Set stores value under key. The change is durable once Set returns without
-// an error.
+// an error, or later if Options.SyncInterval is set.
 //
 // If the log fails, this and every later write returns an error. The failed
 // change is not visible, but may be present after the store is reopened.
@@ -248,7 +254,13 @@ func (s *Store) write(o op) error {
 // snapshot starts after the log has grown again.
 func (s *Store) takeSnapshot(lsn wal.LSN, data map[string]string) {
 	start := time.Now()
-	size, err := writeSnapshot(s.stop, s.fs, s.dir, lsn, data)
+	// The log must not end before the snapshot after a power loss. Open would
+	// refuse that.
+	err := s.log.Sync()
+	var size int64
+	if err == nil {
+		size, err = writeSnapshot(s.stop, s.fs, s.dir, lsn, data)
+	}
 	s.writeMu.Lock()
 	if err == nil {
 		s.snapshotSize = size
@@ -285,7 +297,7 @@ func (s *Store) apply(o op) {
 }
 
 // Close closes the store after a running write finishes. It stops a running
-// snapshot and waits for it. Every acknowledged change is already durable. A
+// snapshot and waits for it, and makes every acknowledged change durable. A
 // second call waits for the first one and returns ErrClosed.
 func (s *Store) Close() error {
 	s.writeMu.Lock()
