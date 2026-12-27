@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/kefyusuf/emanet/internal/fsutil"
 )
 
 const segmentSuffix = ".wal"
@@ -36,6 +38,7 @@ type segmentFile interface {
 type fileSystem interface {
 	list(dir string) (names []string, err error)
 	open(path string, flag int) (segmentFile, error)
+	remove(path string) error
 	syncDir(dir string) error
 }
 
@@ -62,7 +65,9 @@ func (osFS) open(path string, flag int) (segmentFile, error) {
 	return f, nil
 }
 
-func (osFS) syncDir(dir string) error { return syncDir(dir) }
+func (osFS) remove(path string) error { return os.Remove(path) }
+
+func (osFS) syncDir(dir string) error { return fsutil.SyncDir(dir) }
 
 // segmentName returns the name of the segment whose first record is first. It
 // has room for every LSN, so names sort in log order.
@@ -85,7 +90,7 @@ func listSegments(fs fileSystem, dir string) ([]LSN, error) {
 			continue
 		}
 		n, err := strconv.ParseUint(number, 10, 64)
-		if err != nil || segmentName(LSN(n)) != name {
+		if err != nil || n == 0 || segmentName(LSN(n)) != name {
 			return nil, fmt.Errorf("wal: %s is not a valid segment name", filepath.Join(dir, name))
 		}
 		firsts = append(firsts, LSN(n))

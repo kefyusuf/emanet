@@ -47,6 +47,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	dir := flags.String("data", "data", "data directory; its parent must exist")
 	maxConns := flags.Int("max-conns", 128, "largest number of open connections")
 	segmentSize := flags.Int64("segment-size", wal.DefaultSegmentSize, "largest size of a log segment in bytes")
+	snapshotAfter := flags.Int64("snapshot-after", kv.DefaultSnapshotAfter, "write a snapshot after this many bytes of changes")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -59,10 +60,17 @@ func run(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	if *segmentSize < 1 {
 		return errors.New("-segment-size must be at least 1")
 	}
+	if *snapshotAfter < 1 {
+		return errors.New("-snapshot-after must be at least 1")
+	}
 	logger := slog.New(slog.NewJSONHandler(stderr, nil))
 
 	logger.Info("opening store", "dir", *dir)
-	store, err := kv.Open(*dir, wal.Options{SegmentSize: *segmentSize})
+	store, err := kv.Open(*dir, kv.Options{
+		SegmentSize:   *segmentSize,
+		SnapshotAfter: *snapshotAfter,
+		Logger:        logger,
+	})
 	if err != nil {
 		return err
 	}

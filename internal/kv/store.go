@@ -1,9 +1,13 @@
 package kv
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"sync"
+	"time"
 
 	"github.com/kefyusuf/emanet/internal/wal"
 )
@@ -15,6 +19,9 @@ const (
 	// MaxValueSize is the largest value in bytes. With the largest key, it must
 	// fit in one WAL record.
 	MaxValueSize = 512 << 10
+
+	// DefaultSnapshotAfter is used if Options does not set SnapshotAfter.
+	DefaultSnapshotAfter = 64 << 20
 )
 
 var (
@@ -32,18 +39,52 @@ var (
 // inject errors.
 type appendLog interface {
 	Append(payload []byte) (wal.LSN, error)
+	TruncateBefore(lsn wal.LSN) error
 	Close() error
+}
+
+// Options configures a Store. The zero value uses the defaults.
+type Options struct {
+	// SegmentSize is the largest size of a log segment. See wal.Options.
+	SegmentSize int64
+
+	// SnapshotAfter is how many bytes of changes the log must take before the
+	// store writes a new snapshot. If the last snapshot is larger than this, its
+	// size is used instead, so that a large store does not write snapshots all
+	// the time. 0 means DefaultSnapshotAfter.
+	SnapshotAfter int64
+
+	// Logger receives the results of snapshots. Nil discards them.
+	Logger *slog.Logger
 }
 
 // Store is a key-value store that keeps all data in memory and records every
 // change in a write-ahead log. Its methods are safe for concurrent use.
+//
+// It writes a snapshot of all data in the background from time to time and then
+// deletes the part of the log that the snapshot covers.
 type Store struct {
+	fs            fileSystem
+	dir           string
+	snapshotAfter int64
+	logger        *slog.Logger
+
 	// writeMu is held from the append until the map is updated, so the map
 	// changes in log order. A restart then rebuilds the same contents.
 	// It is always taken before dataMu.
 	writeMu sync.Mutex
 	log     appendLog
 	err     error // Set once the store can no longer accept writes.
+
+	// These are guarded by writeMu too.
+	grown        int64 // Bytes of changes since the last snapshot started.
+	snapshotSize int64 // Size of the last snapshot.
+	snapshotting bool
+
+	// Close cancels stop and waits for snapshots.
+	stop      context.Context
+	cancel    context.CancelFunc
+	snapshots sync.WaitGroup
 
 	// dataMu is separate so that Get does not wait for a sync.
 	dataMu sync.RWMutex
@@ -52,33 +93,73 @@ type Store struct {
 	removed int64 // Set only by Open.
 }
 
-// Open opens the store in dir and loads its contents from the log. See wal.Open
-// for how it treats dir, opts, and a damaged log. If a record is not a valid
-// operation, Open returns an error.
-func Open(dir string, opts wal.Options) (*Store, error) {
-	log, err := wal.Open(dir, opts)
+// Open opens the store in dir and loads its contents from the newest snapshot
+// and the log after it. See wal.Open for how it treats dir and a damaged log.
+// If the snapshot is damaged, or a record is not a valid operation, Open returns
+// an error.
+func Open(dir string, opts Options) (*Store, error) {
+	if opts.SnapshotAfter < 0 {
+		return nil, errors.New("kv: SnapshotAfter is negative")
+	}
+	var snap snapshot
+	log, err := wal.Open(dir, wal.Options{
+		SegmentSize: opts.SegmentSize,
+		// This runs under the lock on dir, so no other store can replace the
+		// snapshot in the meantime.
+		Start: func() (_ wal.LSN, err error) {
+			if snap, err = loadSnapshot(dir); err != nil {
+				return 0, fmt.Errorf("load snapshot: %w", err)
+			}
+			return snap.lsn + 1, nil
+		},
+	})
 	if err != nil {
 		return nil, fmt.Errorf("kv: open log: %w", err)
 	}
-	s := newStore(log)
+	s := newStore(log, dir, opts)
 	s.removed = log.RemovedBytes()
-	err = log.Replay(1, func(lsn wal.LSN, payload []byte) error {
+	s.snapshotSize = snap.size
+	if snap.data != nil {
+		s.data = snap.data
+	}
+	err = log.Replay(snap.lsn+1, func(lsn wal.LSN, payload []byte) error {
 		o, err := decodeOp(payload)
 		if err != nil {
 			return fmt.Errorf("LSN %d: %w", lsn, err)
 		}
 		s.apply(o)
+		s.grown += int64(len(payload))
 		return nil
 	})
 	if err != nil {
 		log.Close()
 		return nil, fmt.Errorf("kv: replay log: %w", err)
 	}
+	// wal.Open has synced dir, so the snapshot is durable.
+	if err := removeOldSnapshots(s.fs, dir, snap.lsn); err != nil {
+		log.Close()
+		return nil, fmt.Errorf("kv: remove old snapshots: %w", err)
+	}
 	return s, nil
 }
 
-func newStore(log appendLog) *Store {
-	return &Store{log: log, data: make(map[string]string)}
+func newStore(log appendLog, dir string, opts Options) *Store {
+	s := &Store{
+		fs:            osFS{},
+		dir:           dir,
+		snapshotAfter: opts.SnapshotAfter,
+		logger:        opts.Logger,
+		log:           log,
+		data:          make(map[string]string),
+	}
+	if s.snapshotAfter == 0 {
+		s.snapshotAfter = DefaultSnapshotAfter
+	}
+	if s.logger == nil {
+		s.logger = slog.New(slog.DiscardHandler)
+	}
+	s.stop, s.cancel = context.WithCancel(context.Background())
+	return s
 }
 
 // RemovedBytes returns the size of the incomplete record that Open removed from
@@ -136,15 +217,59 @@ func (s *Store) Delete(key string) (bool, error) {
 	return true, nil
 }
 
-// write appends o to the log and then applies it. The caller must hold writeMu
-// and have checked s.err.
+// write appends o to the log and then applies it. It starts a snapshot if the
+// log has grown enough. The caller must hold writeMu and have checked s.err.
 func (s *Store) write(o op) error {
-	if _, err := s.log.Append(encodeOp(o)); err != nil {
+	payload := encodeOp(o)
+	lsn, err := s.log.Append(payload)
+	if err != nil {
 		s.err = fmt.Errorf("kv: append to log: %w", err)
 		return s.err
 	}
 	s.apply(o)
+
+	s.grown += int64(len(payload))
+	if !s.snapshotting && s.grown >= max(s.snapshotAfter, s.snapshotSize) {
+		// The map now holds exactly the changes up to lsn, and writeMu keeps it
+		// that way during the copy. The copy shares the strings, which never
+		// change.
+		data := maps.Clone(s.data)
+		s.grown = 0
+		s.snapshotting = true
+		s.snapshots.Go(func() { s.takeSnapshot(lsn, data) })
+	}
 	return nil
+}
+
+// takeSnapshot writes data as the snapshot at lsn and deletes what it replaces.
+// A failure is only logged: the log still has every change, and the next
+// snapshot starts after the log has grown again.
+func (s *Store) takeSnapshot(lsn wal.LSN, data map[string]string) {
+	start := time.Now()
+	size, err := writeSnapshot(s.stop, s.fs, s.dir, lsn, data)
+	s.writeMu.Lock()
+	if err == nil {
+		s.snapshotSize = size
+	}
+	s.writeMu.Unlock()
+
+	switch {
+	case err == nil:
+		s.logger.Info("wrote snapshot", "lsn", uint64(lsn), "bytes", size, "duration", time.Since(start).String())
+		// The snapshot is durable, so what it covers is no longer needed.
+		err = errors.Join(s.log.TruncateBefore(lsn+1), removeOldSnapshots(s.fs, s.dir, lsn))
+		if err != nil {
+			s.logger.Warn("could not delete files that a snapshot replaced", "error", err)
+		}
+	case errors.Is(err, context.Canceled):
+		s.logger.Info("stopped a snapshot because the store is closing")
+	default:
+		s.logger.Error("could not write snapshot", "error", err)
+	}
+
+	s.writeMu.Lock()
+	s.snapshotting = false
+	s.writeMu.Unlock()
 }
 
 func (s *Store) apply(o op) {
@@ -157,14 +282,19 @@ func (s *Store) apply(o op) {
 	s.data[o.key] = o.value
 }
 
-// Close closes the store after a running write finishes. Every acknowledged
-// change is already durable.
+// Close closes the store after a running write finishes. It stops a running
+// snapshot and waits for it. Every acknowledged change is already durable.
 func (s *Store) Close() error {
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	if errors.Is(s.err, ErrClosed) {
+		s.writeMu.Unlock()
 		return ErrClosed
 	}
-	s.err = ErrClosed
+	s.err = ErrClosed // No write can start another snapshot now.
+	s.writeMu.Unlock()
+
+	// Closing the log unlocks the directory, so a snapshot must not run after it.
+	s.cancel()
+	s.snapshots.Wait()
 	return s.log.Close()
 }

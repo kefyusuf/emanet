@@ -4,8 +4,8 @@ A durable job queue platform in Go, built from scratch to learn how its parts
 work. *Emanet* is Turkish for something entrusted to your care: a job the
 system has accepted must not be lost.
 
-> **Status:** phase 1 in progress. The key-value store works; snapshots
-> are missing, so its log only grows.
+> **Status:** phase 1 in progress. The key-value store works;
+> benchmarks and group commit are missing.
 > This is a learning project, not intended for production use.
 
 ## Planned architecture
@@ -30,6 +30,9 @@ redis-cli -p 7379 SET greeting hello
 
 It supports `PING`, `GET`, `SET key value`, and `DEL key`, without options.
 `SET` and `DEL` reply after the change has been synced to disk.
+
+All data must fit in memory. From time to time the store writes a snapshot of it
+and deletes the part of the log that the snapshot covers.
 
 ## Phases
 

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/kefyusuf/emanet/internal/kv"
-	"github.com/kefyusuf/emanet/internal/wal"
 )
 
 // testTimeout only limits how long a failing test hangs.
@@ -148,7 +147,7 @@ func expectClosed(t *testing.T, c net.Conn) {
 }
 
 func TestCommands(t *testing.T) {
-	store, err := kv.Open(t.TempDir(), wal.Options{})
+	store, err := kv.Open(t.TempDir(), kv.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +424,7 @@ func TestAcceptErrorIsNotFatal(t *testing.T) {
 }
 
 func TestConcurrentClients(t *testing.T) {
-	store, err := kv.Open(t.TempDir(), wal.Options{})
+	store, err := kv.Open(t.TempDir(), kv.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
