@@ -4,7 +4,8 @@ A durable job queue platform in Go, built from scratch to learn how its parts
 work. *Emanet* is Turkish for something entrusted to your care: a job the
 system has accepted must not be lost.
 
-> **Status:** scaffold only. Nothing is implemented yet.
+> **Status:** phase 1 in progress. The key-value store works; log rotation and
+> snapshots are missing, so its log only grows.
 > This is a learning project, not intended for production use.
 
 ## Planned architecture
@@ -19,6 +20,16 @@ client -> load balancer -> API node 1..N (custom HTTP server)
 ```
 
 Delivery is at-least-once, so jobs must be idempotent.
+
+## Run the key-value store
+
+```sh
+go run ./cmd/emanet-storage -data ./data
+redis-cli -p 7379 SET greeting hello
+```
+
+It supports `PING`, `GET`, `SET key value`, and `DEL key`, without options.
+`SET` and `DEL` reply after the change has been synced to disk.
 
 ## Phases
 
