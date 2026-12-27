@@ -511,9 +511,12 @@ func TestCloseDuringWrites(t *testing.T) {
 	s := mustOpen(t, dir)
 	const writers = 8
 	acked := make([]int, writers)
-	var wg sync.WaitGroup
+	var wg, started sync.WaitGroup
+	started.Add(writers)
 	for w := range writers {
 		wg.Go(func() {
+			first := sync.OnceFunc(started.Done)
+			defer first()
 			for i := 1; ; i++ {
 				err := s.Set(fmt.Sprint(w), fmt.Sprint(i))
 				if errors.Is(err, ErrClosed) {
@@ -524,10 +527,11 @@ func TestCloseDuringWrites(t *testing.T) {
 					return
 				}
 				acked[w] = i
+				first()
 			}
 		})
 	}
-	time.Sleep(50 * time.Millisecond)
+	started.Wait() // Every writer has a successful write.
 	if err := s.Close(); err != nil {
 		t.Error(err)
 	}

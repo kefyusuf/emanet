@@ -371,6 +371,11 @@ func TestAppendBatch(t *testing.T) {
 	}
 	// The first segment has room for one more record.
 	checkCalls(t, fs, "write", "sync", "create 3", "syncdir fake", "write", "write", "sync")
+	l.mu.Lock()
+	if l.syncTimer != nil {
+		t.Error("the log started a timer, but has nothing left to sync")
+	}
+	l.mu.Unlock()
 
 	if _, err := l.AppendBatch(append(batch("e"), make([]byte, maxPayloadSize+1))); !errors.Is(err, errTooLarge) {
 		t.Errorf("err = %v, want errTooLarge", err)
