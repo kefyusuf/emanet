@@ -121,6 +121,6 @@ func (s segment) scan(size int64, fn func(LSN, []byte) error) error {
 		if err := fn(want, payload); err != nil {
 			return err
 		}
-		offset += headerSize + int64(len(payload))
+		offset += RecordSize(payload)
 	}
 }

@@ -122,12 +122,26 @@ func TestTruncateFailure(t *testing.T) {
 	}
 	l.Close()
 
-	if _, err := newLog(fs, "fake", 1, 3); !errors.Is(err, errDisk) {
-		t.Errorf("Open: err = %v, want %v", err, errDisk)
-	}
-	fs.fail, fs.calls = nil, nil
-	if _, err := newLog(fs, "fake", 1, 3); err != nil {
+	// Open does not need the deletion either, but reports the error.
+	l, err := newLog(fs, "fake", 1, 3)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := l.CleanupError(); !errors.Is(err, errDisk) {
+		t.Errorf("CleanupError = %v, want %v", err, errDisk)
+	}
+	if got, want := replay(t, l, 3), []string{"3:c", "4:d"}; !slices.Equal(got, want) {
+		t.Errorf("records after reopening = %q, want %q", got, want)
+	}
+	l.Close()
+
+	fs.fail, fs.calls = nil, nil
+	l, err = newLog(fs, "fake", 1, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.CleanupError(); err != nil {
+		t.Errorf("CleanupError = %v, want nil", err)
 	}
 	// Before the directory is synced, the snapshot that replaces the segments
 	// may not be durable.

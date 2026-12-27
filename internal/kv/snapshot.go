@@ -193,6 +193,9 @@ func decodeSnapshot(r io.Reader, size int64) (snapshot, error) {
 		if err := errors.Join(read(key), read(value)); err != nil {
 			return snapshot{}, err
 		}
+		if _, ok := s.data[string(key)]; ok {
+			return snapshot{}, errInvalidSnapshot
+		}
 		s.data[string(key)] = string(value)
 	}
 	var sum [crc32.Size]byte
@@ -264,15 +267,16 @@ func removeOldSnapshots(fs fileSystem, dir string, newest wal.LSN) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	if err := fs.remove(filepath.Join(dir, snapshotTemp)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		errs = append(errs, err)
 	}
 	for _, lsn := range lsns {
 		if lsn < newest {
 			if err := fs.remove(filepath.Join(dir, snapshotName(lsn))); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

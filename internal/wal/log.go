@@ -41,8 +41,9 @@ type Options struct {
 
 	// Start returns the LSN of the first record that is still needed. Open calls
 	// it after it has locked the directory. Segments that only hold older
-	// records are not verified, and Open deletes them. Nil means that all
-	// records are needed.
+	// records are not verified, and Open deletes them. If that fails, Open still
+	// succeeds and CleanupError returns the error. Nil means that all records
+	// are needed.
 	Start func() (LSN, error)
 }
 
@@ -65,7 +66,9 @@ type Log struct {
 	buf      []byte // Reused to encode records.
 	err      error  // Set once the log can no longer accept records.
 
-	removed int64 // Bytes removed by recovery. Set only by Open.
+	// These are set only by Open.
+	removed    int64 // Bytes removed by recovery.
+	cleanupErr error // Why segments that are not needed could not be deleted.
 }
 
 // Open opens the log in dir and verifies every record in it. It creates dir if
@@ -173,12 +176,15 @@ func newLog(fs fileSystem, dir string, segmentSize int64, start LSN) (_ *Log, er
 	}
 
 	// Delete only now: what makes these segments unnecessary may be a file that
-	// was not durable before the directory was synced.
+	// was not durable before the directory was synced. A failure does no harm,
+	// and the next Open tries again.
+	var errs []error
 	for _, first := range firsts[:old] {
 		if err := fs.remove(filepath.Join(dir, segmentName(first))); err != nil {
-			return nil, fmt.Errorf("wal: delete segment: %w", err)
+			errs = append(errs, fmt.Errorf("wal: delete segment: %w", err))
 		}
 	}
+	l.cleanupErr = errors.Join(errs...)
 	return l, nil
 }
 
@@ -204,7 +210,7 @@ func (l *Log) openSegment(first LSN, isLast bool, start LSN) error {
 	s := l.last()
 	err := s.scan(math.MaxInt64, func(lsn LSN, payload []byte) error {
 		l.next = lsn + 1
-		s.size += headerSize + int64(len(payload))
+		s.size += RecordSize(payload)
 		return nil
 	})
 	damaged := errors.Is(err, errTruncated) || errors.Is(err, errCorrupt)
@@ -239,6 +245,10 @@ func (l *Log) last() *segment { return &l.segments[len(l.segments)-1] }
 // RemovedBytes returns the size of the incomplete record that Open removed, or
 // 0 if the log was intact.
 func (l *Log) RemovedBytes() int64 { return l.removed }
+
+// CleanupError returns why Open could not delete segments that are no longer
+// needed, or nil.
+func (l *Log) CleanupError() error { return l.cleanupErr }
 
 // Append adds a record and returns its LSN. The record is durable once Append
 // returns without an error.

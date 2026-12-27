@@ -77,7 +77,7 @@ type Store struct {
 	err     error // Set once the store can no longer accept writes.
 
 	// These are guarded by writeMu too.
-	grown        int64 // Bytes of changes since the last snapshot started.
+	grown        int64 // Bytes added to the log since the last snapshot started.
 	snapshotSize int64 // Size of the last snapshot.
 	snapshotting bool
 
@@ -85,6 +85,7 @@ type Store struct {
 	stop      context.Context
 	cancel    context.CancelFunc
 	snapshots sync.WaitGroup
+	closed    chan struct{} // Closed when Close is done.
 
 	// dataMu is separate so that Get does not wait for a sync.
 	dataMu sync.RWMutex
@@ -128,17 +129,17 @@ func Open(dir string, opts Options) (*Store, error) {
 			return fmt.Errorf("LSN %d: %w", lsn, err)
 		}
 		s.apply(o)
-		s.grown += int64(len(payload))
+		s.grown += wal.RecordSize(payload)
 		return nil
 	})
 	if err != nil {
 		log.Close()
 		return nil, fmt.Errorf("kv: replay log: %w", err)
 	}
-	// wal.Open has synced dir, so the snapshot is durable.
-	if err := removeOldSnapshots(s.fs, dir, snap.lsn); err != nil {
-		log.Close()
-		return nil, fmt.Errorf("kv: remove old snapshots: %w", err)
+	// wal.Open has synced dir, so the snapshot is durable. The store does not
+	// need the old files, so it can run even if they cannot be deleted.
+	if err := errors.Join(log.CleanupError(), removeOldSnapshots(s.fs, dir, snap.lsn)); err != nil {
+		s.logger.Warn("could not delete files that a snapshot replaced", "error", err)
 	}
 	return s, nil
 }
@@ -151,6 +152,7 @@ func newStore(log appendLog, dir string, opts Options) *Store {
 		logger:        opts.Logger,
 		log:           log,
 		data:          make(map[string]string),
+		closed:        make(chan struct{}),
 	}
 	if s.snapshotAfter == 0 {
 		s.snapshotAfter = DefaultSnapshotAfter
@@ -228,7 +230,7 @@ func (s *Store) write(o op) error {
 	}
 	s.apply(o)
 
-	s.grown += int64(len(payload))
+	s.grown += wal.RecordSize(payload)
 	if !s.snapshotting && s.grown >= max(s.snapshotAfter, s.snapshotSize) {
 		// The map now holds exactly the changes up to lsn, and writeMu keeps it
 		// that way during the copy. The copy shares the strings, which never
@@ -283,13 +285,16 @@ func (s *Store) apply(o op) {
 }
 
 // Close closes the store after a running write finishes. It stops a running
-// snapshot and waits for it. Every acknowledged change is already durable.
+// snapshot and waits for it. Every acknowledged change is already durable. A
+// second call waits for the first one and returns ErrClosed.
 func (s *Store) Close() error {
 	s.writeMu.Lock()
 	if errors.Is(s.err, ErrClosed) {
 		s.writeMu.Unlock()
+		<-s.closed
 		return ErrClosed
 	}
+	defer close(s.closed)
 	s.err = ErrClosed // No write can start another snapshot now.
 	s.writeMu.Unlock()
 

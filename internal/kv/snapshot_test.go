@@ -75,6 +75,13 @@ func TestDamagedSnapshotEncoding(t *testing.T) {
 	if _, err := decode(twice); err == nil {
 		t.Error("accepted a wrong number of entries")
 	}
+	one := encoded(t, 7, map[string]string{"k": "1"})
+	other := encoded(t, 7, map[string]string{"k": "2"})
+	repeated := slices.Concat(one[:len(one)-crc32.Size], other[snapshotHeaderSize:len(other)-crc32.Size])
+	repeated = binary.LittleEndian.AppendUint32(repeated, crc32.Checksum(repeated, castagnoli))
+	if _, err := decode(repeated); err == nil {
+		t.Error("accepted a repeated key")
+	}
 }
 
 func TestDamagedSnapshotAllocation(t *testing.T) {
@@ -423,8 +430,10 @@ func TestStoreDuringSnapshot(t *testing.T) {
 	}
 
 	// Close waits, because the directory must stay locked until the end.
-	closed := make(chan error, 1)
-	go func() { closed <- s.Close() }()
+	closed := make(chan error, 2)
+	for range 2 {
+		go func() { closed <- s.Close() }()
+	}
 	select {
 	case <-closed:
 		t.Error("Close did not wait for the snapshot")
@@ -437,8 +446,9 @@ func TestStoreDuringSnapshot(t *testing.T) {
 		t.Errorf("Open during Close: err = %v, want ErrLocked", err)
 	}
 	close(fs.release)
-	if err := <-closed; err != nil {
-		t.Fatal(err)
+	// Only one of the calls closes the store.
+	if a, b := <-closed, <-closed; (a == nil) == (b == nil) || !errors.Is(errors.Join(a, b), ErrClosed) {
+		t.Fatalf("Close returned %v and %v, want nil and ErrClosed", a, b)
 	}
 
 	// Close stopped the snapshot and did not finish it.
@@ -486,7 +496,8 @@ func TestSnapshotFrequency(t *testing.T) {
 		}
 		return n
 	}
-	value := strings.Repeat("x", 500-opHeaderSize-1) // With the key, 500 bytes.
+	overhead := int(wal.RecordSize(encodeOp(op{kind: opSet, key: "k"})))
+	value := strings.Repeat("x", 500-overhead) // Takes 500 bytes in the log.
 	for i, want := range []int{0, 1, 1, 2} {
 		mustSet(t, s, "k", value)
 		if got := count(); got != want {
@@ -505,6 +516,54 @@ func TestSnapshotFrequency(t *testing.T) {
 	}
 	if got := count(); got != 4 {
 		t.Errorf("after the log grew by the snapshot size: %d snapshots, want 4", got)
+	}
+}
+
+// The store must count what the log takes on disk, also after a restart.
+func TestLogGrowth(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	mustSet(t, s, "k", "")
+	mustSet(t, s, "k2", "value")
+	mustDelete(t, s, "k", true)
+	for range 2 {
+		var want int64
+		for _, data := range files(t, dir) {
+			want += int64(len(data))
+		}
+		if s.grown != want {
+			t.Errorf("grown = %d, but the log has %d bytes", s.grown, want)
+		}
+		s = reopen(t, s, dir)
+	}
+}
+
+// Old files that cannot be deleted must not stop the store.
+func TestOpenWithUndeletableFiles(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpenOptions(t, dir, small)
+	for i := range 5 {
+		mustSet(t, s, "k", fmt.Sprint(i))
+		s.snapshots.Wait()
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A directory with a file in it cannot be deleted like a file.
+	stuck := []string{"00000000000000000001.wal", snapshotName(1), snapshotTemp}
+	for _, name := range stuck {
+		if err := os.MkdirAll(filepath.Join(dir, name, "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var logs bytes.Buffer
+	s = mustOpenOptions(t, dir, Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	checkGet(t, s, "k", "4", true)
+	mustSet(t, s, "k", "5")
+	for _, name := range stuck {
+		if !strings.Contains(logs.String(), name) {
+			t.Errorf("the log does not mention %s: %q", name, logs.String())
+		}
 	}
 }
 
