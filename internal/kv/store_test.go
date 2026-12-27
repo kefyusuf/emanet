@@ -373,7 +373,8 @@ func TestStoreRemovedBytes(t *testing.T) {
 // after release ends that commit and all calls have returned.
 func queued(t *testing.T, s *Store, log *fakeLog, release func(), calls ...func()) {
 	t.Helper()
-	log.started, log.release = make(chan struct{}), make(chan struct{})
+	started := make(chan struct{})
+	log.started, log.release = started, make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() { s.Set("first", "") })
 	<-log.started
@@ -394,11 +395,11 @@ func queued(t *testing.T, s *Store, log *fakeLog, release func(), calls ...func(
 	release()
 	close(log.release)
 	go func() {
-		for range log.started {
+		for range started {
 		}
 	}()
 	wg.Wait()
-	close(log.started)
+	close(started)
 	log.started = nil
 }
 
@@ -440,6 +441,25 @@ func TestGroupCommit(t *testing.T) {
 
 	// The queue is empty again, so the next change must not wait for anyone.
 	mustSet(t, s, "c", "4")
+}
+
+// A snapshot starts after the last change of a batch and counts all of them.
+func TestSnapshotAfterBatch(t *testing.T) {
+	log := &fakeLog{}
+	size := wal.RecordSize(encodeOp(op{kind: opSet, key: "first"}))
+	s := newStore(log, t.TempDir(), Options{SnapshotAfter: 4 * size})
+	set := func(key string) func() {
+		return func() {
+			if err := s.Set(key, ""); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	queued(t, s, log, func() {}, set("key 2"), set("key 3"), set("key 4"))
+	s.snapshots.Wait()
+	if lsns, err := listSnapshots(s.dir); err != nil || !slices.Equal(lsns, []wal.LSN{4}) {
+		t.Errorf("snapshots = %v, %v, want only LSN 4", lsns, err)
+	}
 }
 
 func TestGroupCommitFailure(t *testing.T) {

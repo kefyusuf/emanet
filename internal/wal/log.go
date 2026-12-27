@@ -317,7 +317,6 @@ func (l *Log) AppendBatch(payloads [][]byte) (first LSN, err error) {
 		l.segments = l.segments[:segments]
 		l.last().size = size
 		l.unsynced -= min(l.unsynced, uint32(l.next-first))
-		l.next = first
 		return 0, err
 	}
 	if l.unsynced > 0 && l.syncTimer == nil {
