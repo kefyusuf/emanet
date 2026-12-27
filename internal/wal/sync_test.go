@@ -274,3 +274,21 @@ func TestNegativeSyncInterval(t *testing.T) {
 		t.Error("Open accepted a negative sync interval")
 	}
 }
+
+// The timer may still be set when another sync fails. It must not try again.
+func TestNoBackgroundSyncAfterFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		errDisk := errors.New("disk error")
+		fs := newFakeFS()
+		l := mustNewIntervalLog(t, fs, 0)
+		fs.fail = map[string]error{"sync": errDisk}
+		mustAppendLog(t, l, "a")
+		if err := l.Sync(); !errors.Is(err, errDisk) {
+			t.Errorf("Sync: err = %v, want %v", err, errDisk)
+		}
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		checkCalls(t, fs, "write", "sync")
+		l.Close()
+	})
+}

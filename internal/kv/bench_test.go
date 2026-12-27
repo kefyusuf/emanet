@@ -18,7 +18,7 @@ func BenchmarkCopyForSnapshot(b *testing.B) {
 				data[fmt.Sprint("key", i)] = value
 			}
 			for b.Loop() {
-				maps.Clone(data)
+				_ = maps.Clone(data)
 			}
 		})
 	}
