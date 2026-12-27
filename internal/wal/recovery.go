@@ -12,10 +12,11 @@ const maxRecordSize = headerSize + maxPayloadSize
 // of the segment must be the offset of the first record that cannot be read,
 // and cause the reason.
 //
-// Append syncs each record before the next one is written, so a crash can only
-// damage the last record. recoverTail returns cause without changing the file
-// if the damage does not fit that: removing it could then lose acknowledged
-// records.
+// A crash can damage any record that was not synced, and later ones can still be
+// intact. recoverTail removes them all, because the log must not have gaps. It
+// returns cause without changing the file if a durable record may be damaged:
+// Append keeps unsynced records within maxRecordSize, and later records show
+// what was synced before them.
 func (l *Log) recoverTail(cause error) error {
 	s := l.last()
 	// Read one byte too many to notice a tail that is too long.
@@ -23,7 +24,7 @@ func (l *Log) recoverTail(cause error) error {
 	if err != nil {
 		return fmt.Errorf("wal: read segment: %w", err)
 	}
-	if len(tail) > maxRecordSize || l.hasLaterRecord(tail) {
+	if len(tail) > maxRecordSize || l.durableRecordDamaged(tail) {
 		return cause
 	}
 
@@ -34,32 +35,53 @@ func (l *Log) recoverTail(cause error) error {
 	return nil
 }
 
-// hasLaterRecord reports whether tail shows that the damage is not an
-// incomplete last write.
+// durableRecordDamaged reports whether tail shows that the damaged record at its
+// start was already durable, or that the log has a gap there.
 //
-// A valid header is enough evidence, even if its payload is damaged too: Append
-// starts a record only after the one before it is durable. Not reading payloads
-// also keeps the scan linear, whatever lengths the headers claim.
-func (l *Log) hasLaterRecord(tail []byte) bool {
-	// The damaged record may have lost its length, so a later record can start
-	// at any offset.
-	for i := 0; i+headerSize <= len(tail); i++ {
-		_, n, ok := parseHeader((*[headerSize]byte)(tail[i:]))
-		if !ok {
-			continue
+// A valid header of a later record is enough evidence, even if its payload is
+// damaged too. Not reading payloads also keeps the scan linear, whatever lengths
+// the headers claim.
+func (l *Log) durableRecordDamaged(tail []byte) bool {
+	header := func(i int) (length int, unsynced, lsn LSN, ok bool) {
+		if i+headerSize > len(tail) {
+			return 0, 0, 0, false
 		}
-		lsn := LSN(n)
-		if i == 0 {
-			// This is the damaged record itself. Another LSN means a gap in the
-			// log, not an incomplete write.
-			if lsn != l.next {
-				return true
-			}
-			continue
+		n, u, id, ok := parseHeader((*[headerSize]byte)(tail[i:]))
+		return int(n), LSN(u), LSN(id), ok
+	}
+
+	// Follow the intact headers first. They show where each payload ends, so
+	// bytes in it that look like a header are not mistaken for one. Trust a
+	// length only if the next record or the end of the file is there, because
+	// bytes may be missing.
+	start := 0
+	length, unsynced, lsn, ok := header(start)
+	if ok && lsn != l.next {
+		return true // A gap in the log, not an incomplete write.
+	}
+	for ok {
+		// The records before lsn were synced, except for the last unsynced ones.
+		if lsn-l.next > unsynced {
+			return true
 		}
-		// Payloads can contain bytes that look like a header. Ignore an LSN that
-		// is too high for the number of records that fit before this offset.
-		if lsn > l.next && lsn-l.next <= LSN(i/headerSize) {
+		end := start + headerSize + length
+		if end == len(tail) {
+			return false
+		}
+		want := lsn + 1
+		length, unsynced, lsn, ok = header(end)
+		if !ok || lsn != want {
+			break
+		}
+		start = end
+	}
+
+	// From here on, a later record can start at any offset. Payloads can still
+	// contain bytes that look like a header. Ignore an LSN that is too high for
+	// the number of records that fit before the offset.
+	for i := start + 1; i+headerSize <= len(tail); i++ {
+		_, unsynced, lsn, ok := header(i)
+		if ok && lsn > l.next && lsn-l.next <= LSN(i/headerSize) && lsn-l.next > unsynced {
 			return true
 		}
 	}

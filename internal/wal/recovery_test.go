@@ -91,8 +91,8 @@ func TestRecoveryScanDoesNotReadPayloads(t *testing.T) {
 	tail = tail[:len(tail)-1]
 	l := &Log{next: 2}
 	if allocs := testing.AllocsPerRun(1, func() {
-		if l.hasLaterRecord(tail) {
-			t.Error("hasLaterRecord = true, want false")
+		if l.durableRecordDamaged(tail) {
+			t.Error("durableRecordDamaged = true, want false")
 		}
 	}); allocs != 0 {
 		t.Errorf("scan made %v allocations, want 0", allocs)

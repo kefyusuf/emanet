@@ -8,6 +8,7 @@ import (
 	"flag"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -73,6 +74,28 @@ func TestRunKeepsData(t *testing.T) {
 	}
 }
 
+// Only a log that does not sync every change marks a record as unsynced.
+func TestRunSyncInterval(t *testing.T) {
+	for interval, want := range map[string]byte{"0": 0, "1h": 1} {
+		dir := filepath.Join(t.TempDir(), "data")
+		addr, stop := startRun(t, "-addr", "127.0.0.1:0", "-data", dir, "-sync-interval", interval)
+		const set = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+		roundTrip(t, addr, set+set, "+OK\r\n+OK\r\n")
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		log, err := os.ReadFile(filepath.Join(dir, "00000000000000000001.wal"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Bits 21 to 31 of the second record have the number of unsynced
+		// records before it.
+		if got := log[len(log)/2+2] >> 5; got != want {
+			t.Errorf("-sync-interval %s: %d unsynced records, want %d", interval, got, want)
+		}
+	}
+}
+
 func TestDefaultAddressIsLocal(t *testing.T) {
 	host, _, err := net.SplitHostPort(defaultAddr)
 	if err != nil || host != "127.0.0.1" {
@@ -88,6 +111,7 @@ func TestRunErrors(t *testing.T) {
 		"no connections":      {"-data", dir, "-max-conns", "0"},
 		"no segment size":     {"-data", dir, "-segment-size", "0"},
 		"no snapshot size":    {"-data", dir, "-snapshot-after", "0"},
+		"negative interval":   {"-data", dir, "-sync-interval", "-1s"},
 		"bad address":         {"-data", dir, "-addr", "127.0.0.1:notaport"},
 		"missing parent":      {"-data", filepath.Join(dir, "a", "b")},
 	} {

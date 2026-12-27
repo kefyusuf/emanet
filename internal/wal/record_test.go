@@ -15,7 +15,7 @@ import (
 
 func mustAppend(t testing.TB, dst []byte, lsn uint64, payload []byte) []byte {
 	t.Helper()
-	b, err := appendRecord(dst, lsn, payload)
+	b, err := appendRecord(dst, lsn, 0, payload)
 	if err != nil {
 		t.Fatalf("appendRecord(lsn=%d, %d-byte payload): %v", lsn, len(payload), err)
 	}
@@ -45,6 +45,26 @@ func TestAppendRecordFormat(t *testing.T) {
 	want := append(bytes.Clone(prefix), rawRecord(0x0102030405060708, []byte("hello"))...)
 	if !bytes.Equal(got, want) {
 		t.Errorf("encoded bytes differ\n got %x\nwant %x", got, want)
+	}
+}
+
+func TestRecordUnsynced(t *testing.T) {
+	for _, unsynced := range []uint32{0, 1, maxUnsynced} {
+		b, err := appendRecord(nil, 5000, unsynced, make([]byte, maxPayloadSize))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := rawHeader(unsynced<<21|maxPayloadSize, 5000)
+		if !bytes.HasPrefix(b, want) {
+			t.Errorf("header = %x, want %x", b[:len(want)], want)
+		}
+		length, got, lsn, ok := parseHeader((*[headerSize]byte)(b))
+		if length != maxPayloadSize || got != unsynced || lsn != 5000 || !ok {
+			t.Errorf("parseHeader = (%d, %d, %d, %v), want (%d, %d, 5000, true)", length, got, lsn, ok, maxPayloadSize, unsynced)
+		}
+		if _, payload, err := readRecord(bytes.NewReader(b)); err != nil || len(payload) != maxPayloadSize {
+			t.Errorf("readRecord = (%d bytes, %v)", len(payload), err)
+		}
 	}
 }
 
@@ -171,7 +191,7 @@ func TestReadRecordRejectsLengthBeforeAllocating(t *testing.T) {
 }
 
 func TestAppendRecordTooLarge(t *testing.T) {
-	if _, err := appendRecord(nil, 1, make([]byte, maxPayloadSize+1)); !errors.Is(err, errTooLarge) {
+	if _, err := appendRecord(nil, 1, 0, make([]byte, maxPayloadSize+1)); !errors.Is(err, errTooLarge) {
 		t.Errorf("err = %v, want errTooLarge", err)
 	}
 }
@@ -206,7 +226,12 @@ func FuzzReadRecord(f *testing.F) {
 			return
 		}
 		// Every accepted record has exactly one encoding.
-		if again := mustAppend(t, nil, lsn, payload); !bytes.HasPrefix(b, again) {
+		_, unsynced, _, _ := parseHeader((*[headerSize]byte)(b))
+		again, err := appendRecord(nil, lsn, unsynced, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.HasPrefix(b, again) {
 			t.Fatalf("record does not encode back to its input\n got %x\nfrom %x", again, b)
 		}
 	})

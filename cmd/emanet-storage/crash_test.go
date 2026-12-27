@@ -43,11 +43,11 @@ type process struct {
 }
 
 // launch starts the program and waits until it begins to open the store.
-func launch(t *testing.T, dir string) *process {
+func launch(t *testing.T, dir string, args ...string) *process {
 	t.Helper()
 	p := &process{
-		cmd: exec.Command(os.Args[0], "-addr", "127.0.0.1:0", "-data", dir,
-			"-segment-size", strconv.Itoa(segmentSize), "-snapshot-after", strconv.Itoa(snapshotAfter)),
+		cmd: exec.Command(os.Args[0], append([]string{"-addr", "127.0.0.1:0", "-data", dir,
+			"-segment-size", strconv.Itoa(segmentSize), "-snapshot-after", strconv.Itoa(snapshotAfter)}, args...)...),
 		logged: make(chan struct{}),
 	}
 	p.cmd.Env = append(os.Environ(), runMainEnv+"=1")
@@ -75,7 +75,7 @@ func (p *process) await(t *testing.T, msg string) {
 		if err := json.Unmarshal(p.log.Bytes(), &entry); err != nil {
 			t.Fatalf("the program did not start: %s", p.log.Text())
 		}
-		if strings.HasPrefix(entry.Msg, "removed an incomplete record") {
+		if strings.HasPrefix(entry.Msg, "removed incomplete records") {
 			p.removed = true
 		}
 		if entry.Msg == msg {
@@ -87,9 +87,9 @@ func (p *process) await(t *testing.T, msg string) {
 }
 
 // startProcess starts the program and waits until it accepts connections.
-func startProcess(t *testing.T, dir string) *process {
+func startProcess(t *testing.T, dir string, args ...string) *process {
 	t.Helper()
-	p := launch(t, dir)
+	p := launch(t, dir, args...)
 	opening := time.Now()
 	p.await(t, "listening")
 	p.openTime = time.Since(opening)
@@ -103,9 +103,9 @@ func startProcess(t *testing.T, dir string) *process {
 
 // killWhileOpening starts the program and kills it at a random moment within
 // openTime. It reports whether the program was still opening the store.
-func killWhileOpening(t *testing.T, dir string, openTime time.Duration) bool {
+func killWhileOpening(t *testing.T, dir string, openTime time.Duration, args ...string) bool {
 	t.Helper()
-	p := launch(t, dir)
+	p := launch(t, dir, args...)
 	time.Sleep(rand.N(openTime))
 	if err := p.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
@@ -166,6 +166,9 @@ const (
 	// The first snapshot starts after a few changes, and later ones whenever
 	// the changes are as large as the last snapshot.
 	snapshotAfter = 128
+
+	// Segments are named after their first LSN.
+	firstSegment = "00000000000000000001.wal"
 )
 
 func newClient(id int) *client {
@@ -297,6 +300,18 @@ func list(t *testing.T, dir, pattern string) []string {
 	return paths
 }
 
+// waitForSnapshot waits until the store has a snapshot and has deleted its first
+// segment. If that takes too long, it returns, and the checks at the end of the
+// test fail.
+func waitForSnapshot(t *testing.T, dir string) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if len(list(t, dir, "*.snapshot")) > 0 && len(list(t, dir, firstSegment)) == 0 {
+			return
+		}
+	}
+}
+
 // TestKill kills the program at random moments under load and checks that no
 // acknowledged change is lost.
 //
@@ -307,6 +322,17 @@ func list(t *testing.T, dir, pattern string) []string {
 // are rare. To get some, run the test with TMPDIR set to a memory file system
 // that allows executables.
 func TestKill(t *testing.T) {
+	t.Run("sync every change", func(t *testing.T) { testKill(t, true) })
+	// Tiny segments would sync nearly every change, because the log is synced
+	// before each new one.
+	t.Run("sync interval", func(t *testing.T) {
+		testKill(t, false, "-sync-interval", "20ms", "-segment-size", "1024", "-snapshot-after", "1024")
+	})
+}
+
+// testKill runs the program with args, which override the defaults of launch.
+// syncAll says that it syncs every change.
+func testKill(t *testing.T, syncAll bool, args ...string) {
 	rounds := 100
 	if testing.Short() {
 		rounds = 10
@@ -345,11 +371,11 @@ func TestKill(t *testing.T) {
 			}
 		}
 
-		if round%4 == 3 && killWhileOpening(t, dir, openTime) {
+		if round%4 == 3 && killWhileOpening(t, dir, openTime, args...) {
 			opening++
 		}
 
-		p := startProcess(t, dir)
+		p := startProcess(t, dir, args...)
 		check(p)
 		openTime = p.openTime
 
@@ -363,6 +389,10 @@ func TestKill(t *testing.T) {
 					t.Errorf("client %d failed before the kill: %v", c.id, err)
 				}
 			})
+		}
+		if round%roundsPerLog == 1 {
+			// On a slow disk, the random times alone can be too short for this.
+			waitForSnapshot(t, dir)
 		}
 		time.Sleep(rand.N(maxLoadTime))
 		killed.Store(true)
@@ -380,16 +410,14 @@ func TestKill(t *testing.T) {
 			}
 		}
 		if round%roundsPerLog == roundsPerLog-1 || round == rounds-1 {
-			p := startProcess(t, dir)
+			p := startProcess(t, dir, args...)
 			check(p)
 			p.kill(t)
-			// Segments are named after their first LSN.
 			segments := list(t, dir, "*.wal")
-			const first = "00000000000000000001.wal"
-			if filepath.Base(segments[len(segments)-1]) != first {
+			if filepath.Base(segments[len(segments)-1]) != firstSegment {
 				split++
 			}
-			if filepath.Base(segments[0]) != first {
+			if filepath.Base(segments[0]) != firstSegment {
 				truncated++
 			}
 			if len(list(t, dir, "*.snapshot")) > 0 {
@@ -409,8 +437,9 @@ func TestKill(t *testing.T) {
 	if split == 0 || snapshots == 0 || truncated == 0 {
 		t.Error("no log was split, or no snapshot was taken, or no segment was deleted")
 	}
-	// A short run is too small to rely on these.
-	if !testing.Short() && (applied == 0 || opening == 0 || interrupted == 0) {
+	// These are too rare to rely on in a short run, or without a sync that
+	// delays each reply.
+	if syncAll && !testing.Short() && (applied == 0 || opening == 0 || interrupted == 0) {
 		t.Error("no kill arrived between a write and its reply, while the store was opening, or during a snapshot")
 	}
 }

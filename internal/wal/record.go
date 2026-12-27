@@ -14,6 +14,11 @@ const (
 
 	// maxPayloadSize is the largest payload a record can hold.
 	maxPayloadSize = 1 << 20
+
+	// lengthBits is how many bits of the length field hold the length. The rest
+	// hold the number of unsynced records.
+	lengthBits  = 21
+	maxUnsynced = 1<<(32-lengthBits) - 1
 )
 
 var (
@@ -37,7 +42,8 @@ func RecordSize(payload []byte) int64 { return headerSize + int64(len(payload)) 
 //
 // Layout, little-endian:
 //
-//	length       uint32  payload bytes, header excluded
+//	length       uint32  payload bytes, header excluded, in the low 21 bits;
+//	                     unsynced in the high 11 bits
 //	lsn          uint64
 //	header_crc   uint32  CRC-32C over length and lsn
 //	payload_crc  uint32  CRC-32C over lsn and payload
@@ -46,13 +52,17 @@ func RecordSize(payload []byte) int64 { return headerSize + int64(len(payload)) 
 // The separate header_crc lets a reader trust length before it reads the
 // payload, so a damaged length is not mistaken for a cut record. payload_crc
 // covers lsn to tie the payload to its own header.
-func appendRecord(dst []byte, lsn uint64, payload []byte) ([]byte, error) {
+//
+// unsynced is how many records directly before this one were not known to be
+// durable when it was written. It must not be above maxUnsynced. Recovery uses
+// it to tell an incomplete write from damage to a durable record.
+func appendRecord(dst []byte, lsn uint64, unsynced uint32, payload []byte) ([]byte, error) {
 	if len(payload) > maxPayloadSize {
 		return dst, errTooLarge
 	}
 
 	var header [headerSize]byte
-	binary.LittleEndian.PutUint32(header[0:4], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(header[0:4], unsynced<<lengthBits|uint32(len(payload)))
 	binary.LittleEndian.PutUint64(header[4:12], lsn)
 	binary.LittleEndian.PutUint32(header[12:16], headerChecksum(&header))
 	binary.LittleEndian.PutUint32(header[16:20], payloadChecksum(&header, payload))
@@ -74,7 +84,7 @@ func readRecord(r io.Reader) (lsn uint64, payload []byte, err error) {
 		return 0, nil, err
 	}
 
-	length, lsn, ok := parseHeader(&header)
+	length, _, lsn, ok := parseHeader(&header)
 	if !ok {
 		return 0, nil, errCorrupt
 	}
@@ -94,19 +104,20 @@ func readRecord(r io.Reader) (lsn uint64, payload []byte, err error) {
 	return lsn, payload, nil
 }
 
-// parseHeader returns the length and lsn fields. ok is false if the header is
+// parseHeader returns the length, unsynced, and lsn fields. ok is false if the header is
 // damaged or length is above maxPayloadSize.
-func parseHeader(header *[headerSize]byte) (length uint32, lsn uint64, ok bool) {
+func parseHeader(header *[headerSize]byte) (length, unsynced uint32, lsn uint64, ok bool) {
 	if headerChecksum(header) != binary.LittleEndian.Uint32(header[12:16]) {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	// A checksum detects accidental damage only, so still limit length. Readers
 	// allocate that many bytes.
-	length = binary.LittleEndian.Uint32(header[0:4])
+	field := binary.LittleEndian.Uint32(header[0:4])
+	length = field & (1<<lengthBits - 1)
 	if length > maxPayloadSize {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return length, binary.LittleEndian.Uint64(header[4:12]), true
+	return length, field >> lengthBits, binary.LittleEndian.Uint64(header[4:12]), true
 }
 
 // headerChecksum returns the CRC-32C of the length and lsn fields.
