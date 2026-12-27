@@ -142,8 +142,13 @@ func TestBackgroundSyncFailure(t *testing.T) {
 func TestForcedSyncFailure(t *testing.T) {
 	errDisk := errors.New("disk error")
 	for name, cause := range map[string]func(*Log) error{
-		"sync":        func(l *Log) error { return l.Sync() },
-		"close":       func(l *Log) error { return l.Close() },
+		"sync":  func(l *Log) error { return l.Sync() },
+		"close": func(l *Log) error { return l.Close() },
+		"limit": func(l *Log) error {
+			l.unsynced = maxUnsynced + 1
+			_, err := l.Append(nil)
+			return err
+		},
 		"new segment": func(l *Log) error { _, err := l.Append(make([]byte, 100)); return err },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -158,7 +163,10 @@ func TestForcedSyncFailure(t *testing.T) {
 			if _, err := l.Append(nil); err == nil {
 				t.Error("Append succeeded after a failed sync")
 			}
-			l.Close()
+			// Record 1 was acknowledged and may be lost.
+			if err := l.Close(); name != "close" && !errors.Is(err, errDisk) {
+				t.Errorf("Close: err = %v, want %v", err, errDisk)
+			}
 		})
 	}
 }
@@ -234,12 +242,26 @@ func TestDamageToSyncedRecord(t *testing.T) {
 	}
 	damaged := record(2, 0)
 	damaged[headerSize] ^= 1
+
+	// Clients choose the payloads, so these can contain a header.
+	withHeader := func(lsn uint64, unsynced uint32, inner uint64) []byte {
+		b, err := appendRecord(nil, lsn, unsynced, append([]byte("x"), rawHeader(0, inner)...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	headerLost := record(3, 1)
+	clear(headerLost[:headerSize])
 	for _, tt := range []struct {
 		name   string
 		later  []byte
 		refuse bool
 	}{
 		{"nothing later", nil, false},
+		{"header in a later payload", withHeader(3, 1, 4), false},
+		{"sync after a header in a payload", slices.Concat(withHeader(3, 1, 4), record(4, 0)), true},
+		{"sync after a lost header", slices.Concat(headerLost, record(4, 1)), true},
 		{"next record after a sync", record(3, 0), true},
 		{"next record before a sync", record(3, 1), false},
 		{"later record shows a sync", slices.Concat(record(3, 1), record(4, 1)), true},
@@ -291,4 +313,37 @@ func TestNoBackgroundSyncAfterFailure(t *testing.T) {
 		checkCalls(t, fs, "write", "sync")
 		l.Close()
 	})
+}
+
+func TestHeaderInDamagedPayload(t *testing.T) {
+	for _, tt := range []struct {
+		unsynced uint32 // Of the record after the damaged one.
+		refuse   bool
+	}{{1, false}, {0, true}} {
+		fs := newFakeFS()
+		data := mustAppend(t, nil, 1, append([]byte("x"), rawHeader(0, 2)...))
+		data[headerSize] ^= 1
+		data, err := appendRecord(data, 2, tt.unsynced, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs.files[segmentName(1)] = &fakeFile{fs: fs, data: data}
+		if _, err := newLog(fs, "fake", DefaultSegmentSize, 1); errors.Is(err, errCorrupt) != tt.refuse {
+			t.Errorf("%d unsynced: err = %v, want refused = %v", tt.unsynced, err, tt.refuse)
+		}
+	}
+}
+
+// A crash can damage unsynced records, but it does not move the next one into
+// their place.
+func TestGapBeforeUnsyncedRecord(t *testing.T) {
+	data, err := appendRecord(mustAppend(t, nil, 1, nil), 3, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := newFakeFS()
+	fs.files[segmentName(1)] = &fakeFile{fs: fs, data: data}
+	if _, err := newLog(fs, "fake", DefaultSegmentSize, 1); !errors.Is(err, errCorrupt) {
+		t.Errorf("err = %v, want errCorrupt", err)
+	}
 }

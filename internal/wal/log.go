@@ -79,7 +79,6 @@ type Log struct {
 	unsynced      uint32 // Acknowledged records that are not durable yet.
 	unsyncedBytes int64
 	syncTimer     *time.Timer // Set while a background sync is due.
-	backgroundErr error       // Of a failed background sync.
 
 	// These are set only by Open.
 	removed    int64 // Bytes removed by recovery.
@@ -343,7 +342,7 @@ func (l *Log) syncInBackground() {
 	defer l.mu.Unlock()
 	l.syncTimer = nil
 	if l.err == nil {
-		l.backgroundErr = l.sync()
+		l.sync() // An error is kept in l.err.
 	}
 }
 
@@ -467,17 +466,19 @@ func (l *Log) TruncateBefore(lsn LSN) error {
 }
 
 // Close makes all acknowledged records durable and closes the log. It returns an
-// error if that fails, or if an earlier background sync failed. Close does not
-// wait for a running Replay.
+// error if that fails, or if an earlier failure left acknowledged records that
+// are not durable. Close does not wait for a running Replay.
 func (l *Log) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if errors.Is(l.err, ErrClosed) {
 		return ErrClosed
 	}
-	err := l.backgroundErr
+	var err error
 	if l.err == nil {
 		err = l.sync()
+	} else if l.unsynced > 0 {
+		err = l.err
 	}
 	l.err = ErrClosed
 	if l.syncTimer != nil {
