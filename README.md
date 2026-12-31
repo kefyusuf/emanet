@@ -4,7 +4,7 @@ A durable job queue platform in Go, built from scratch to learn how its parts
 work. *Emanet* is Turkish for something entrusted to your care: a job the
 system has accepted must not be lost.
 
-> **Status:** the key-value store of phase 1 works. The message broker is next.
+> **Status:** the key-value store of phase 1 works. The message broker is in progress.
 > This is a learning project, not intended for production use.
 
 ## Planned architecture
@@ -40,7 +40,7 @@ and deletes the part of the log that the snapshot covers.
 ## Phases
 
 1. WAL and key-value store ([#1](https://github.com/kefyusuf/emanet/issues/1))
-2. Message broker: ack, redelivery, consumer offsets
+2. Message broker: leases, ack, redelivery, dead letters ([#26](https://github.com/kefyusuf/emanet/issues/26))
 3. Worker pool
 4. HTTP server
 5. Load balancer: health checks, connection draining
