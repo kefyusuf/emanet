@@ -126,12 +126,12 @@ func decodeRecord(b []byte) (record, error) {
 	case kindReserve, kindExtend:
 		r.attempt = binary.LittleEndian.Uint32(b[8:])
 		r.at = int64(binary.LittleEndian.Uint64(b[12:]))
-		if r.attempt == 0 || r.at <= 0 {
+		if r.attempt == 0 || r.at == 0 {
 			return record{}, errInvalidRecord
 		}
 	case kindFail:
 		r.at = int64(binary.LittleEndian.Uint64(b[8:]))
-		if r.at <= 0 {
+		if r.at == 0 {
 			return record{}, errInvalidRecord
 		}
 	}

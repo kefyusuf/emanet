@@ -21,6 +21,10 @@ var (
 		{kind: kindDead, id: 7},
 		{kind: kindRequeue, id: 7},
 		{kind: kindDelete, id: 7},
+		// A clock before 1970 must not make the log unreadable.
+		{kind: kindReserve, id: 7, attempt: 1, at: -1},
+		{kind: kindExtend, id: 7, attempt: 1, at: math.MinInt64},
+		{kind: kindFail, id: 7, at: -1},
 	}
 )
 
@@ -87,7 +91,6 @@ var invalidRecords = map[string]string{
 	"reserve too long":     "\x02" + id7 + num2 + num9 + "x",
 	"zero attempt":         "\x02" + id7 + "\x00\x00\x00\x00" + num9,
 	"zero deadline":        "\x03" + id7 + num2 + zero,
-	"negative deadline":    "\x02" + id7 + num2 + "\x00\x00\x00\x00\x00\x00\x00\x80",
 	"fail cut short":       "\x05" + id7,
 	"fail too long":        "\x05" + id7 + num9 + "x",
 	"zero retry time":      "\x05" + id7 + zero,
